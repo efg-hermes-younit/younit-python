@@ -13,6 +13,7 @@ to the caller so they can verify via list_orders whether it landed.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -135,6 +136,27 @@ def build_httpx_client(settings: Settings) -> httpx.Client:
     )
 
 
+def _raise_if_gateway_block(response: httpx.Response) -> None:
+    """Raise APIError when a 2xx response is an HTML page instead of JSON.
+
+    The API gateway can answer a blocked request with HTTP 200 and an HTML
+    "Request Rejected" page. Without this check the caller fails later with an
+    unhelpful JSON decode error, and a rejected cancel looks like a crash.
+    """
+    if "text/html" not in response.headers.get("content-type", "").lower():
+        return
+    body = response.text
+    support_id = re.search(r"support ID is:\s*(\d+)", body)
+    detail = f" (support ID {support_id.group(1)})" if support_id else ""
+    raise APIError(
+        "The API gateway rejected the request: it returned an HTML page instead of JSON"
+        f"{detail}. The request was not processed. Contact support with this ID if it persists.",
+        status_code=response.status_code,
+        response_body=body,
+        request_id=response.headers.get("X-Request-Id") or response.headers.get("x-request-id"),
+    )
+
+
 def raise_for_status(response: httpx.Response) -> None:
     """Raise the appropriate :class:`~younit.exceptions.APIError` subclass.
 
@@ -151,6 +173,7 @@ def raise_for_status(response: httpx.Response) -> None:
         APIError: On any other non-2xx status.
     """
     if response.is_success:
+        _raise_if_gateway_block(response)
         return
 
     status = response.status_code

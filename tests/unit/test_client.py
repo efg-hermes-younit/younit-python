@@ -1714,7 +1714,7 @@ class TestAmendFundOrder:
 
 
 class TestCancelFundOrder:
-    def test_calls_dedicated_fund_cancel_endpoint_no_body(self, respx_mock):
+    def test_calls_dedicated_fund_cancel_endpoint_with_empty_json_body(self, respx_mock):
         client = _make_client(respx_mock)
         cancel_route = respx_mock.post(f"{FAKE_BASE_URL}/api/v1/orders/fund/54262884/cancel").mock(
             return_value=httpx.Response(200, json={"data": True, "messages": []})
@@ -1726,7 +1726,7 @@ class TestCancelFundOrder:
             client.close()
 
         assert result is True
-        assert cancel_route.calls.last.request.content in (b"", None)
+        assert cancel_route.calls.last.request.content == b"{}"  # no profileId, but not bodyless
 
     def test_raises_order_rejected_on_failure_response(self, respx_mock):
         client = _make_client(respx_mock)

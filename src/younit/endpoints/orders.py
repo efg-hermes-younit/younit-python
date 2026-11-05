@@ -401,8 +401,9 @@ def cancel_fund_order(
     Calls ``POST /api/v1/orders/fund/{orderId}/cancel`` — a dedicated
     fund-specific cancel endpoint confirmed in the OpenAPI spec, separate
     from the stock cancel endpoint (``/api/v1/orders/normal/{orderId}/cancel``).
-    Unlike the stock cancel endpoint, this one takes no request body (no
-    ``profileId`` needed, per the spec).
+    Unlike the stock cancel endpoint, no ``profileId`` is needed (per the spec).
+    An empty JSON body (``{}``) is still sent: the API gateway rejects this
+    POST with an HTML "Request Rejected" page when it has no body.
 
     Args:
         http: httpx client instance.
@@ -426,7 +427,7 @@ def cancel_fund_order(
     }
 
     _log.info("cancelling_fund_order", order_id=order_id)
-    response = http.post(url, headers=headers)
+    response = http.post(url, headers=headers, json={})
     raise_for_status(response)
 
     data: Any = response.json()
