@@ -63,15 +63,21 @@ AI_CLIENT_ENV_EXAMPLE = BRIDGE_PATH.parent / ".env.example"
 
 
 class TestEnvExample:
-    @pytest.mark.parametrize("path", [ROOT_ENV_EXAMPLE, AI_CLIENT_ENV_EXAMPLE])
-    def test_both_files_have_the_limits_commented_out_and_no_simulation(
-        self, path: pathlib.Path
+    @pytest.mark.parametrize(
+        ("path", "simulation_line"),
+        [(ROOT_ENV_EXAMPLE, True), (AI_CLIENT_ENV_EXAMPLE, False)],
+    )
+    def test_limits_commented_out_and_simulation_only_in_root_file(
+        self, path: pathlib.Path, simulation_line: bool
     ) -> None:
         lines = path.read_text(encoding="utf-8").splitlines()
         for name in ("EFG_MCP_MAX_ORDER_VALUE_EGP", "EFG_MCP_MAX_DAILY_ORDERS"):
             assert any(line.startswith(f"# {name}=") for line in lines), name
             assert not any(line.startswith(f"{name}=") for line in lines), name
-        assert "EFG_SIMULATION" not in "\n".join(lines)
+        if simulation_line:
+            assert "EFG_SIMULATION=false" in lines
+        else:
+            assert "EFG_SIMULATION" not in "\n".join(lines)
 
     def test_root_file_documents_readonly_as_a_commented_line(self) -> None:
         lines = ROOT_ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
@@ -127,6 +133,7 @@ class TestBuildServerEnv:
         assert pathlib.Path(bridge.server_parameters().cwd) == BRIDGE_PATH.parent
 
 
+# The bridge keeps blocking simulation until it is verified for the AI client demos.
 class TestSimulationCheck:
     MESSAGE = (
         "EFG_SIMULATION is temporarily disabled in this version while simulation mode "
@@ -176,12 +183,28 @@ class TestSimulationCheck:
         assert captured.err.strip() == self.MESSAGE
         assert captured.out == ""
 
-    def test_message_matches_the_sdk(self, bridge: ModuleType) -> None:
+    def test_sdk_allows_simulation_while_bridge_still_refuses_it(
+        self,
+        bridge: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
         from younit.config import Settings
 
-        with pytest.raises(Exception, match="EFG_SIMULATION") as exc_info:
-            Settings(trading_id=conf.FAKE_TRADING_ID, api_key=conf.FAKE_API_KEY, simulation=True)
-        assert exc_info.value.message == bridge.SIMULATION_DISABLED_MESSAGE == self.MESSAGE
+        settings = Settings(trading_id="x", api_key="y", simulation=True)
+        assert settings.server_select_header == "simulation"
+
+        monkeypatch.setenv("EFG_SIMULATION", "true")
+        monkeypatch.setattr(bridge, "stdio_client", lambda *a, **k: None)
+
+        async def attempt() -> None:
+            async with bridge.connect_to_server():
+                pass
+
+        with pytest.raises(SystemExit):
+            asyncio.run(attempt())
+        assert bridge.SIMULATION_DISABLED_MESSAGE == self.MESSAGE
+        assert capsys.readouterr().err.strip() == bridge.SIMULATION_DISABLED_MESSAGE
 
     @pytest.mark.parametrize("value", [None, "", "false", "FALSE", " False ", "0", "no", "NO"])
     def test_unset_or_off_values_start_normally(

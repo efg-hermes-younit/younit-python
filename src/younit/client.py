@@ -118,8 +118,8 @@ class Client:
     Args:
         trading_id: Trading identifier. Overrides ``TRADING_ID``.
         api_key: Authentication secret. Overrides ``API_KEY``.
-        simulation: Temporarily disabled in this version while simulation mode
-            is being verified; passing True raises ``ConfigError``. Leave unset.
+        simulation: If True, uses simulation mode (X-Server-Select: simulation).
+            Overrides ``EFG_SIMULATION``. Defaults to False.
         company_code: Company code header. Overrides ``EFG_COMPANY_CODE``.
         accept_language: Language header. Overrides ``EFG_ACCEPT_LANGUAGE``.
         timeout_seconds: Request timeout. Overrides ``EFG_TIMEOUT_SECONDS``.
@@ -130,8 +130,7 @@ class Client:
             Defaults to False (loads on construction).
 
     Raises:
-        ConfigError: If required credentials are missing, or if the temporarily
-            disabled ``simulation`` setting is enabled.
+        ConfigError: If required credentials are missing.
         InvalidCredentials: If TRADING_ID or API_KEY is rejected.
         AuthError: On any other authentication failure.
     """
@@ -179,6 +178,7 @@ class Client:
             level=self._settings.log_level,
             debug=self._settings.debug,
         )
+        _log.info("client_mode", mode="simulation" if self._settings.simulation else "real")
 
         self._http = build_httpx_client(self._settings)
         self._default_headers = build_default_headers(self._settings)

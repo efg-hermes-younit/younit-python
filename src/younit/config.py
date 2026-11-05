@@ -8,6 +8,7 @@ Example::
     # From environment (e.g. in a .env file or shell):
     # TRADING_ID=your-trading-id
     # API_KEY=your-api-key
+    # EFG_SIMULATION=false
 
     from younit.config import Settings
 
@@ -22,10 +23,8 @@ Example::
 
 from __future__ import annotations
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-from younit.exceptions import ConfigError
 
 # Confirmed production hosts. Hardcoded intentionally — no longer configurable
 # via env var or public constructor argument. For internal/staging use only,
@@ -72,8 +71,9 @@ class Settings(BaseSettings):
     simulation: bool = Field(
         default=False,
         description=(
-            "Temporarily disabled in this version while simulation mode is being "
-            "verified: any true value raises ConfigError."
+            "When True, sends X-Server-Select: simulation on all requests. "
+            "Set EFG_SIMULATION=true. "
+            "Streaming is not affected: it always connects to the production streaming host."
         ),
     )
     company_code: str = Field(
@@ -157,17 +157,6 @@ class Settings(BaseSettings):
         if v not in ("en", "ar"):
             raise ValueError(f"accept_language must be 'en' or 'ar', got {v!r}")
         return v
-
-    @model_validator(mode="after")
-    def reject_simulation(self) -> Settings:
-        """Fail loudly: simulation mode is temporarily disabled pending verification."""
-        if self.simulation:
-            raise ConfigError(
-                "EFG_SIMULATION is temporarily disabled in this version while "
-                "simulation mode is being verified. "
-                "Remove EFG_SIMULATION to continue."
-            )
-        return self
 
     @property
     def server_select_header(self) -> str:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import conftest as conf
 import httpx
 import pytest
 import respx
 
+from younit.client import Client
 from younit.config import Settings
 from younit.exceptions import (
     APIError,
@@ -282,6 +284,11 @@ class TestBuildDefaultHeaders:
         assert "x-api-version" in headers
         assert "User-Agent" in headers
 
+    def test_simulation_sets_server_select(self) -> None:
+        s = Settings(trading_id="test-id", api_key="test-key", simulation=True)
+        headers = build_default_headers(s)
+        assert headers["X-Server-Select"] == "simulation"
+
     def test_real_sets_server_select(self) -> None:
         s = Settings(trading_id="test-id", api_key="test-key", simulation=False)
         headers = build_default_headers(s)
@@ -291,6 +298,28 @@ class TestBuildDefaultHeaders:
         s = Settings(trading_id="test-id", api_key="test-key")
         headers = build_default_headers(s)
         assert "younit-python" in headers["User-Agent"]
+
+    @pytest.mark.usefixtures("auth_routes")
+    @pytest.mark.parametrize(("simulation", "expected"), [(True, "simulation"), (False, "real")])
+    def test_client_sends_server_select_on_endpoint_call(
+        self, respx_mock: respx.MockRouter, simulation: bool, expected: str
+    ) -> None:
+        route = respx_mock.get(f"{conf.FAKE_BASE_URL}/api/v1/orders/7/info").mock(
+            return_value=httpx.Response(200, json={"data": None})
+        )
+        client = Client(
+            trading_id=conf.FAKE_TRADING_ID,
+            api_key=conf.FAKE_API_KEY,
+            simulation=simulation,
+            lazy_auth=True,
+            lazy_symbols=True,
+            _base_url_override=conf.FAKE_BASE_URL,
+        )
+        try:
+            client.get_order(7)
+        finally:
+            client.close()
+        assert route.calls.last.request.headers["X-Server-Select"] == expected
 
 
 class TestBuildSslContext:
