@@ -30,7 +30,7 @@ import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from younit.config import _STREAMING_URL
+from younit._environment import PRODUCTION
 from younit.exceptions import ConnectionFailed, StreamingError, SubscriptionFailed
 from younit.logging import get_logger
 from younit.models.streaming import (
@@ -78,6 +78,7 @@ class StreamingClient:
         settings: The SDK :class:`~younit.config.Settings` instance.
         token_getter: Callable that returns the current valid client token.
         symbol_resolver: Callable that maps a ticker string to a stock ID.
+        streaming_url: Lightstreamer server URL. Defaults to production.
 
     Example::
 
@@ -95,11 +96,13 @@ class StreamingClient:
         token_getter: Callable[[], str],
         symbol_resolver: Callable[[str], int],
         profile_id_getter: Callable[[], int | None] | None = None,
+        streaming_url: str = PRODUCTION.streaming_url,
     ) -> None:
         self._settings = settings
         self._token_getter = token_getter
         self._symbol_resolver = symbol_resolver
         self._profile_id_getter = profile_id_getter
+        self._streaming_url = streaming_url
 
         self._ls_client: Any = None  # LightstreamerClient, imported lazily
         self._lock = threading.RLock()  # RLock: token_getter re-enters during _do_connect
@@ -134,7 +137,7 @@ class StreamingClient:
         if not self._connect_event.wait(timeout=_CONNECT_TIMEOUT):
             raise ConnectionFailed(
                 f"Lightstreamer connection timed out after {_CONNECT_TIMEOUT}s. "
-                f"Check network connectivity to {_STREAMING_URL}.",
+                f"Check network connectivity to {self._streaming_url}.",
                 status="TIMEOUT",
             )
 
@@ -502,7 +505,7 @@ class StreamingClient:
 
         token = self._token_getter()
         ls_client = LightstreamerClient(
-            _STREAMING_URL,
+            self._streaming_url,
             self._settings.streaming_adapter,
         )
         ls_client.connectionDetails.setUser(self._settings.trading_id)
@@ -513,7 +516,7 @@ class StreamingClient:
 
         _log.info(
             "streaming_connecting",
-            url=_STREAMING_URL,
+            url=self._streaming_url,
             adapter=self._settings.streaming_adapter,
         )
         ls_client.connect()

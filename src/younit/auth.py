@@ -12,7 +12,8 @@ from typing import Protocol, runtime_checkable
 
 import httpx
 
-from younit.config import _TOKEN_URL, Settings
+from younit._environment import PRODUCTION
+from younit.config import Settings
 from younit.exceptions import AuthError, InvalidCredentials, TokenExpired
 from younit.http import build_default_headers
 from younit.logging import get_logger
@@ -103,10 +104,12 @@ class IdentityProvider:
         settings: Settings,
         http: httpx.Client,
         store: TokenStore | None = None,
+        token_url: str = PRODUCTION.token_url,
     ) -> None:
         self._settings = settings
         self._http = http
         self._store = store or InMemoryTokenStore()
+        self._token_url = token_url
         self._token: _TokenRecord | None = None
 
     def authenticate(self) -> None:
@@ -198,7 +201,7 @@ class IdentityProvider:
         _log.info("fetching_token")
         try:
             response = self._http.post(
-                _TOKEN_URL,
+                self._token_url,
                 json={
                     "tradingId": self._settings.trading_id,
                     "secret": self._settings.api_key.get_secret_value(),

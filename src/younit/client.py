@@ -33,8 +33,9 @@ import httpx
 from pydantic import ValidationError
 
 from younit import _security_class_snapshot
+from younit._environment import PRODUCTION, Environment
 from younit.auth import IdentityProvider, TokenStore
-from younit.config import _BASE_URL, Settings
+from younit.config import Settings
 from younit.endpoints import account as _account
 from younit.endpoints import funds as _funds
 from younit.endpoints import market_data as _market_data
@@ -148,7 +149,12 @@ class Client:
         lazy_auth: bool = False,
         lazy_symbols: bool = False,
         _base_url_override: str | None = None,  # internal/staging use only; not read from env
+        _environment: Environment | None = None,  # internal use only; not read from env
     ) -> None:
+        if _environment is not None and _base_url_override is not None:
+            raise ConfigError("Pass either _environment or _base_url_override, not both.")
+        environment = _environment if _environment is not None else PRODUCTION
+
         # Build settings from constructor args + env vars
         kwargs: dict[str, Any] = {}
         if trading_id is not None:
@@ -172,17 +178,30 @@ class Client:
                 for error in exc.errors(include_input=False, include_context=False)
             )
             raise ConfigError(f"Invalid configuration: {details}") from None
-        self._base_url = _base_url_override if _base_url_override is not None else _BASE_URL
+        self._base_url = (
+            _base_url_override if _base_url_override is not None else environment.api_base_url
+        )
+        self._environment = environment
 
         configure_logging(
             level=self._settings.log_level,
             debug=self._settings.debug,
         )
         _log.info("client_mode", mode="simulation" if self._settings.simulation else "real")
+        if environment != PRODUCTION:
+            _log.warning(
+                "non_production_environment",
+                name=environment.name,
+                api_url=environment.api_base_url,
+                token_url=environment.token_url,
+                streaming_url=environment.streaming_url,
+            )
 
         self._http = build_httpx_client(self._settings)
         self._default_headers = build_default_headers(self._settings)
-        self._auth = IdentityProvider(self._settings, self._http, store=token_store)
+        self._auth = IdentityProvider(
+            self._settings, self._http, store=token_store, token_url=environment.token_url
+        )
         self._symbols = SymbolCache(self._settings.default_market_id)
         self._cached_profile_id: int | None = None
         self.streaming: StreamingClient = StreamingClient(
@@ -190,6 +209,7 @@ class Client:
             token_getter=self._get_token_and_notify_streaming,
             symbol_resolver=self._resolve,
             profile_id_getter=self._get_profile_id,
+            streaming_url=environment.streaming_url,
         )
         self._http.auth = BearerTokenAuth(self._authorization, self._refresh_authorization)
 
