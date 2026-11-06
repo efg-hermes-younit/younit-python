@@ -2,6 +2,7 @@
 
 Endpoints:
 - GET /api/v1/trading/buying-power/normal/{stockId}
+- GET /core-services/embedded-trading/balance/{stockId} (profile ID lookup)
 """
 
 from __future__ import annotations
@@ -66,3 +67,46 @@ def get_buying_power(
             "The stock may not be available for trading on this profile."
         )
     return BuyingPower.model_validate(data)
+
+
+def get_balance_profile_id(
+    http: httpx.Client,
+    base_url: str,
+    default_headers: dict[str, str],
+    *,
+    token: str,
+    stock_id: int,
+    market_id: int = 1,
+) -> int | None:
+    """Read the trading profile ID from the embedded-trading balance endpoint.
+
+    Calls ``GET /core-services/embedded-trading/balance/{stockId}?marketId=...``
+    with the normal token (never signed) and returns ``data.ProfileID``. The
+    key is matched case-insensitively.
+
+    Returns:
+        The profile ID, or None if the answer has no usable ProfileID.
+
+    Raises:
+        APIError: On HTTP error responses.
+    """
+    url = f"{base_url}/core-services/embedded-trading/balance/{stock_id}"
+    headers = {**default_headers, "Authorization": f"Bearer {token}"}
+
+    _log.debug("get_balance_profile_id", url=url, stock_id=stock_id, market_id=market_id)
+    response = http.get(url, headers=headers, params={"marketId": market_id})
+    raise_for_status(response)
+
+    data: Any = response.json()
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        data = data["data"]
+    if not isinstance(data, dict):
+        return None
+    for key, value in data.items():
+        if key.lower() != "profileid":
+            continue
+        if isinstance(value, str) and value.isdigit():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None

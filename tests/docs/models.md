@@ -202,7 +202,7 @@ Defined in [portfolio.py](../src/younit/models/portfolio.py) as a Pydantic `Base
 
 ## BuyingPower
 
-Buying power and profile information for a stock; `profile_id` is required for order placement. Returned by `client.buying_power()`, and used internally by `client.buy()`/`client.sell()`/`client.place_order()`.
+Buying power and profile information for a stock; `profile_id` is required for order placement. Returned by `client.buying_power()`, and used internally by `client.buy()`/`client.sell()`/`client.place_order()` only as the fallback `profile_id` lookup (after the `Client(profile_id=...)` override and the embedded-trading balance endpoint).
 
 Defined in [portfolio.py](../src/younit/models/portfolio.py) as a Pydantic `BaseModel`.
 

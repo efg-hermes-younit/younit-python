@@ -235,6 +235,10 @@ def _make_client(respx_mock, raw_stocks=RAW_STOCKS) -> Client:
     respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/1", name="market_stocks").mock(
         return_value=httpx.Response(200, json=raw_stocks)
     )
+    # No balance answer: profile_id falls back to the buying power these tests mock.
+    respx_mock.get(
+        url__startswith=f"{FAKE_BASE_URL}/core-services/embedded-trading/balance/", name="balance"
+    ).respond(404)
     client = Client(
         trading_id=conf.FAKE_TRADING_ID,
         api_key=conf.FAKE_API_KEY,

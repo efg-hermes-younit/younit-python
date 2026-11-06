@@ -59,7 +59,7 @@ from younit.enums import (
     OrderVia,
     SubOrderVia,
 )
-from younit.exceptions import ConfigError, OrderRejected
+from younit.exceptions import APIError, ConfigError, OrderRejected
 from younit.http import BearerTokenAuth, build_default_headers, build_httpx_client, raise_for_status
 from younit.logging import configure_logging, get_logger
 from younit.models.account import AccountInfo
@@ -138,9 +138,15 @@ class Client:
             Defaults to False (authenticates on construction).
         lazy_symbols: If True, defers symbol cache loading until first resolve.
             Defaults to False (loads on construction).
+        profile_id: Optional override for the trading profile ID used by
+            buy/sell, amend, cancel, order history and list_orders. When given,
+            no lookup call is made. Never read from the environment. When
+            omitted, it is read from the embedded-trading balance endpoint,
+            falling back to buying power, and cached for the session.
 
     Raises:
-        ConfigError: If required credentials are missing.
+        ConfigError: If required credentials are missing, or profile_id is
+            not a positive integer.
         InvalidCredentials: If TRADING_ID or API_KEY is rejected.
         AuthError: On any other authentication failure.
     """
@@ -157,6 +163,7 @@ class Client:
         token_store: TokenStore | None = None,
         lazy_auth: bool = False,
         lazy_symbols: bool = False,
+        profile_id: int | None = None,
         _base_url_override: str | None = None,  # internal/staging use only; not read from env
         _environment: Environment | None = None,  # internal use only; not read from env
         _signer: Signer | None = None,  # tests and internal use only; not read from env
@@ -164,6 +171,10 @@ class Client:
     ) -> None:
         if _environment is not None and _base_url_override is not None:
             raise ConfigError("Pass either _environment or _base_url_override, not both.")
+        if profile_id is not None and (
+            isinstance(profile_id, bool) or not isinstance(profile_id, int) or profile_id <= 0
+        ):
+            raise ConfigError("profile_id must be a positive integer.")
         environment = _environment if _environment is not None else PRODUCTION
 
         # Build settings from constructor args + env vars
@@ -215,6 +226,7 @@ class Client:
         )
         self._symbols = SymbolCache(self._settings.default_market_id)
         self._cached_profile_id: int | None = None
+        self._profile_id_override: int | None = profile_id
         self.streaming: StreamingClient = StreamingClient(
             settings=self._settings,
             token_getter=self._get_token_and_notify_streaming,
@@ -239,6 +251,8 @@ class Client:
                 signer=self._get_signer,
                 enroll=self.enroll_device,
                 base_path=urlsplit(self._base_url).path.rstrip("/"),
+                authorization=self._authorization,
+                refresh_authorization=self._refresh_authorization,
             ),
             policy=_signing_policy,
             api_base_url=self._base_url,
@@ -278,8 +292,11 @@ class Client:
     def enroll_device(self) -> dict[str, Any]:
         """Enroll this computer for trading.
 
-        Each account trades from one enrolled computer. Enrolling shows a
-        Windows administrator prompt once; later trading needs no prompt.
+        Each account trades from one enrolled computer. With the default EFG
+        gateway design, enrolling registers the chip key with the server and
+        shows no prompt; the server completes the enrollment on the first
+        signed order. Modes that send an activation secret show a Windows
+        administrator prompt once.
 
         Returns:
             ``{"device_id": ..., "status": "enrolled"}``.
@@ -288,7 +305,8 @@ class Client:
             DeviceBindingError: A subclass describing why enrollment failed.
         """
         result, token = self._device.enroll()
-        self._trading.set_token(token)
+        if token is not None:
+            self._trading.set_token(token)
         return result
 
     def device_status(self) -> dict[str, Any]:
@@ -397,17 +415,49 @@ class Client:
         )
         self._symbols.load(raw)
 
-    def _get_profile_id(self) -> int | None:
-        """Return the cached profileId, fetching it via buying_power if needed."""
+    def _get_profile_id(self, stock_id: int | None = None, *, strict: bool = False) -> int | None:
+        """Return the profileId: override, cache, balance endpoint, then buying power.
+
+        Args:
+            stock_id: Stock to look up with; defaults to the first cached symbol.
+            strict: Let buying-power errors propagate (order placement) instead of
+                logging them and returning None.
+        """
+        if self._profile_id_override is not None:
+            return self._profile_id_override
         if self._cached_profile_id is not None:
             return self._cached_profile_id
-        if not self._symbols.is_loaded:
-            self._load_symbols()
-        # Pick any stock from the symbol cache to fetch the profile_id
-        symbols = self._symbols.all_symbols()
-        if not symbols:
+        if stock_id is None:
+            if not self._symbols.is_loaded:
+                self._load_symbols()
+            # Pick any stock from the symbol cache to look the profile_id up with
+            symbols = self._symbols.all_symbols()
+            if not symbols:
+                return None
+            stock_id = self._symbols.resolve(symbols[0])
+
+        profile_id = self._balance_profile_id(stock_id)
+        if profile_id is None:
+            profile_id = self._buying_power_profile_id(stock_id, strict=strict)
+        if profile_id is not None:
+            self._cached_profile_id = profile_id
+        return profile_id
+
+    def _balance_profile_id(self, stock_id: int) -> int | None:
+        try:
+            return _trading.get_balance_profile_id(
+                self._http,
+                self._base_url,
+                self._default_headers,
+                token=self._token(),
+                stock_id=stock_id,
+                market_id=self._settings.default_market_id,
+            )
+        except (APIError, httpx.HTTPError, ValueError) as exc:
+            _log.warning("profile_id_balance_failed", error=type(exc).__name__)
             return None
-        stock_id = self._symbols.resolve(symbols[0])
+
+    def _buying_power_profile_id(self, stock_id: int, *, strict: bool) -> int | None:
         try:
             bp = _trading.get_buying_power(
                 self._http,
@@ -417,11 +467,12 @@ class Client:
                 stock_id=stock_id,
                 market_id=self._settings.default_market_id,
             )
-            if bp.profile_id is not None:
-                self._cached_profile_id = bp.profile_id
         except Exception:
+            if strict:
+                raise
             _log.warning("profile_id_fetch_failed", exc_info=True)
-        return self._cached_profile_id
+            return None
+        return bp.profile_id
 
     # ------------------------------------------------------------------
     # Public: symbol management
@@ -447,13 +498,13 @@ class Client:
     def profile_id(self) -> int | None:
         """The trading profile ID for this account.
 
-        Resolved lazily on first access (may trigger a buying_power()
-        call on an arbitrary symbol from the loaded symbol cache if not
-        already cached from a prior buy()/sell()/buying_power() call
-        this session). Cached after first successful resolution — the
-        underlying API call happens at most once per Client instance,
-        since a single account has one profile_id that doesn't change
-        during the session.
+        Resolved lazily on first access, in this order: the ``profile_id``
+        constructor override; the cached value (from a prior lookup,
+        buy()/sell() or buying_power() call); the embedded-trading balance
+        endpoint for an arbitrary symbol from the loaded symbol cache; and
+        finally buying_power() on that symbol. Cached after the first
+        successful resolution, since a single account has one profile_id
+        that doesn't change during the session.
 
         Returns:
             The resolved profile_id, or None if it cannot be resolved
@@ -1443,7 +1494,8 @@ class Client:
         """Place an order with full explicit control.
 
         Implements the 3-call order placement flow:
-        1. Call buying_power to get profileId
+        1. Resolve the profileId (``profile_id`` override, session cache, the
+           embedded-trading balance endpoint, then buying power as a fallback)
         2. (Limit orders only) Call quote to validate price within allowed range
         3. POST /api/v1/orders/normal
 
@@ -1520,24 +1572,17 @@ class Client:
 
         stock_id = self._resolve(symbol)
 
-        # Step 1: Get profileId from buying_power
-        bp = _trading.get_buying_power(
-            self._http,
-            self._base_url,
-            self._default_headers,
-            token=self._token(),
-            stock_id=stock_id,
-            market_id=self._settings.default_market_id,
-        )
-        profile_id = bp.profile_id
+        # Step 1: profileId (override, cache, balance endpoint, then buying power).
+        # Only the profileId is needed here, not the buying power amount.
+        profile_id = self._get_profile_id(stock_id, strict=True)
         if profile_id is None:
             from younit.exceptions import InvalidOrder
 
             raise InvalidOrder(
-                f"Buying power response for {symbol!r} did not include a profileId. "
+                f"Could not resolve a profileId for {symbol!r}: neither the balance nor "
+                "the buying power answer included one. "
                 "The stock may not be available for trading on this profile."
             )
-        self._cached_profile_id = profile_id
 
         # Step 2 (limit orders only): Validate price against allowed range
         if limit is not None:

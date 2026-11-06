@@ -3,6 +3,7 @@
 Contract v0.1.0. Phase 1: only the six order endpoints are signed by default.
 Server answers are read in the contract style and in EFG's response style
 ({"data": {...}, "messages": [...]}, camelCase fields).
+TOKEN_MODE and ACTIVATION select EFG's gateway design (the default) or contract 0.1.0.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from younit import _state
 from younit._signer import Signer
 from younit.config import Settings
 from younit.exceptions import (
+    ConfigError,
     DeviceBindingError,
     DeviceNotEnrolled,
     DeviceRejected,
@@ -47,6 +49,20 @@ ENROLL_PATH = "/api/public-keys/devices/enroll"
 # Contract proposal (CONTRACT.md section 4); to be confirmed with the server team.
 SIGNED_LOGIN_PATH = "/v1/token"
 READ_ONLY_LOGIN_PATH = "/api/public-keys/token"
+BALANCE_PATH_PREFIX = "/core-services/embedded-trading/balance/"
+
+# Code-only switches; never read from the environment or Settings.
+# TOKEN_MODE "single" (EFG gateway, verified on staging 2026-11-06): signed requests carry
+# the normal token from READ_ONLY_LOGIN_PATH; there is no signed login and no trading token.
+# TOKEN_MODE "trading" (contract 0.1.0): signed requests carry a token from SIGNED_LOGIN_PATH.
+TOKEN_MODE = "single"  # noqa: S105 - a mode name, not a secret
+# ACTIVATION "off" (EFG): enroll registers and posts the key only; the server marks the device
+# enrolled on its first verified signed request. "first_signed_request": the activation secret
+# is sent once, on the first signed request. "login" (contract 0.1.0): sent on the signed login.
+ACTIVATION = "off"
+_SUPPORTED_MODES = frozenset(
+    {("single", "off"), ("single", "first_signed_request"), ("trading", "login")}
+)
 
 
 class SigningPolicy(enum.Enum):
@@ -78,6 +94,8 @@ _ENROLLING_NOW_MESSAGE = (
     "This computer is not enrolled for trading. Enrolling now; "
     "Windows will ask for administrator permission once."
 )
+# ACTIVATION "off" runs no activate, so there is no administrator prompt.
+_ENROLLING_NOW_NO_PROMPT_MESSAGE = "This computer is not enrolled for trading. Enrolling now."
 
 
 def is_order_route(method: str, path: str) -> bool:
@@ -89,7 +107,7 @@ def is_order_route(method: str, path: str) -> bool:
 def needs_signing(method: str, path: str, policy: SigningPolicy) -> bool:
     """Whether a request (path relative to the API base, no query) must be signed."""
     if policy is SigningPolicy.ALL:
-        return path not in _NEVER_SIGNED_PATHS
+        return path not in _NEVER_SIGNED_PATHS and not path.startswith(BALANCE_PATH_PREFIX)
     return is_order_route(method, path)
 
 
@@ -243,7 +261,7 @@ def _raise_server_error(response: httpx.Response) -> None:
     raise DeviceBindingError(message, code=code)
 
 
-_ALREADY_ENROLLED_STATUSES = frozenset({"already_enrolled", "enrolled"})
+_ALREADY_ENROLLED_STATUSES = frozenset({"already_enrolled", "enrolled", "success"})
 
 
 def _is_text(value: object) -> bool:
@@ -254,7 +272,9 @@ def _parse_enroll_answer(response: httpx.Response) -> dict[str, Any]:
     """Normalise a contract or EFG style enroll answer to the contract field names.
 
     The fields decide the flow, not the status word: staging answers a challenge
-    with status "success", the contract with "challenge".
+    with status "success", the contract with "challenge". Staging answers a device
+    that is already active with status "success", an empty challenge and an
+    enrollmentId; that is already enrolled.
     """
     payload = _json_object(response)
     if payload is None:
@@ -265,6 +285,7 @@ def _parse_enroll_answer(response: httpx.Response) -> dict[str, Any]:
     enrollment_id = _field(fields, "enrollment_id")
     challenge = _field(fields, "challenge")
     already = isinstance(status, str) and status.lower() in _ALREADY_ENROLLED_STATUSES
+    no_challenge = challenge is None or challenge == ""
 
     if _is_text(challenge) and _is_text(enrollment_id):
         if _is_text(device_id):
@@ -274,7 +295,7 @@ def _parse_enroll_answer(response: httpx.Response) -> dict[str, Any]:
                 "enrollment_id": enrollment_id,
                 "challenge": challenge,
             }
-    elif already and _is_text(device_id):
+    elif already and no_challenge and _is_text(device_id):
         return {"status": "already_enrolled", "device_id": device_id}
 
     partial = already or _is_text(challenge) or _is_text(enrollment_id)
@@ -306,6 +327,20 @@ class DeviceBinding:
         self._signer = signer
         self._now = now if now is not None else _utcnow
         self._clock = clock if clock is not None else time.monotonic
+        if (TOKEN_MODE, ACTIVATION) not in _SUPPORTED_MODES:
+            raise ConfigError(
+                f"Unsupported device binding mode: TOKEN_MODE={TOKEN_MODE!r}, "
+                f"ACTIVATION={ACTIVATION!r}."
+            )
+        self.token_mode = TOKEN_MODE
+        self.activation_mode = ACTIVATION
+        # (enrollment_id, activation secret) for the first signed request; memory only.
+        self._pending_activation: tuple[str, str] | None = None
+
+    def take_activation(self) -> tuple[str, str] | None:
+        """Return the enrollment headers once, for the first signed request."""
+        pending, self._pending_activation = self._pending_activation, None
+        return pending
 
     # ------------------------------------------------------------------
     # Local state (device.json)
@@ -516,8 +551,11 @@ class DeviceBinding:
             code=str(chip or "unknown"),
         )
 
-    def enroll(self) -> tuple[dict[str, Any], TradingToken]:
-        """Enroll this computer and log in; returns ({device_id, status}, token)."""
+    def enroll(self) -> tuple[dict[str, Any], TradingToken | None]:
+        """Enroll this computer; returns ({device_id, status}, trading token or None).
+
+        TOKEN_MODE "trading" logs in and returns the trading token; "single" returns None.
+        """
         signer = self._signer()
         self._require_chip(signer.status())
         # Without --new the signer reuses an existing key and returns its proof.
@@ -534,21 +572,26 @@ class DeviceBinding:
                 # Contract rule 7: an already_enrolled answer does not count as an attempt.
                 self._forget_attempt(stamp)
                 self._update_entry(device_id=device_id, status="enrolled")
-                token = self.login()
+                token = self.login() if self.token_mode == "trading" else None  # noqa: S105
                 _log.info("device_already_enrolled")
                 return {"device_id": device_id, "status": "enrolled"}, token
 
-            activation = signer.activate(answer["challenge"])
-            try:
-                token = self.login(enrollment_id=answer["enrollment_id"], activation=activation)
-            except EnrollmentExpired:
-                if attempt == 0 and self._retry_after() is None:
-                    _log.warning(
-                        "device_enrollment_expired_restarting",
-                        reason="the administrator prompt took more than 5 minutes",
-                    )
-                    continue
-                raise
+            token = None
+            if self.activation_mode == "first_signed_request":
+                activation = signer.activate(answer["challenge"])
+                self._pending_activation = (answer["enrollment_id"], activation)
+            elif self.activation_mode == "login":
+                activation = signer.activate(answer["challenge"])
+                try:
+                    token = self.login(enrollment_id=answer["enrollment_id"], activation=activation)
+                except EnrollmentExpired:
+                    if attempt == 0 and self._retry_after() is None:
+                        _log.warning(
+                            "device_enrollment_expired_restarting",
+                            reason="the administrator prompt took more than 5 minutes",
+                        )
+                        continue
+                    raise
             self._update_entry(
                 device_id=device_id, status="enrolled", enrolled_at=self._now().isoformat()
             )
@@ -597,7 +640,11 @@ class TradingSession:
 
 
 class TradingAuth(httpx.Auth):
-    """Sign one request with the chip and attach the trading token."""
+    """Sign one request with the chip and attach the token for TOKEN_MODE.
+
+    "single": the normal Authorization value (same as BearerTokenAuth).
+    "trading": the token from the signed login (TradingSession).
+    """
 
     requires_request_body = True
     requires_response_body = True
@@ -610,18 +657,46 @@ class TradingAuth(httpx.Auth):
         signer: Callable[[], Signer],
         enroll: Callable[[], object],
         base_path: str,
+        authorization: Callable[[], str],
+        refresh_authorization: Callable[[], str],
     ) -> None:
         self._session = session
         self._binding = binding
         self._signer = signer
         self._enroll = enroll
         self._base_path = base_path
+        self._normal_authorization = authorization
+        self._refresh_normal_authorization = refresh_authorization
+
+    def _single(self) -> bool:
+        return self._binding.token_mode == "single"  # noqa: S105
 
     def _authorization(self) -> str:
         if not self._binding.is_enrolled():
-            _log.info(_ENROLLING_NOW_MESSAGE)
+            if self._binding.activation_mode == "off":
+                _log.info(_ENROLLING_NOW_NO_PROMPT_MESSAGE)
+            else:
+                _log.info(_ENROLLING_NOW_MESSAGE)
             self._enroll()
+        if self._single():
+            return self._normal_authorization()
         return self._session.get_authorization()
+
+    def _refreshed_authorization(self) -> str:
+        if self._single():
+            return self._refresh_normal_authorization()
+        self._session.invalidate()
+        return self._authorization()
+
+    def _is_token_problem(self, response: httpx.Response) -> bool:
+        """A 401 about the token, not a signature refusal (those are never retried)."""
+        if response.status_code != 401:
+            return False
+        code = _contract_code(response)
+        if code in _REFRESH_CODES:
+            return True
+        # EFG answers an expired normal token without a contract code.
+        return self._single() and code is None
 
     def _sign(self, request: httpx.Request, authorization: str) -> None:
         # Sign the exact target and bytes that go on the wire.
@@ -631,11 +706,14 @@ class TradingAuth(httpx.Auth):
         request.headers.update(headers)
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        self._sign(request, self._authorization())
+        authorization = self._authorization()
+        activation = self._binding.take_activation()
+        if activation is not None:
+            request.headers["X-Enrollment-Id"], request.headers["X-Activation"] = activation
+        self._sign(request, authorization)
         response = yield request
-        if response.status_code == 401 and _contract_code(response) in _REFRESH_CODES:
-            self._session.invalidate()
-            self._sign(request, self._authorization())
+        if self._is_token_problem(response):
+            self._sign(request, self._refreshed_authorization())
             response = yield request
         self._raise_for_refusal(request, response)
 

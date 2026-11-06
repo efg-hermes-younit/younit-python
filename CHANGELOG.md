@@ -9,6 +9,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- `Client(profile_id=...)`: optional override for the trading profile ID used by orders, cancels, amends, order history and `list_orders`. When given, no lookup call is made. Not read from the environment.
+
+### Changed
+- The profile ID is now read from the embedded-trading balance endpoint, with buying power as the fallback, and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order.
+
 ---
 
 ## [0.1.1] - 2026-11-02

@@ -67,6 +67,13 @@ class SigningFake(FakeSigner):
 
 
 @pytest.fixture(autouse=True)
+def contract_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover contract 0.1.0: trading token from the signed login."""
+    monkeypatch.setattr(_device, "TOKEN_MODE", "trading")
+    monkeypatch.setattr(_device, "ACTIVATION", "login")
+
+
+@pytest.fixture(autouse=True)
 def state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "younit-state"
     path.mkdir()
@@ -244,7 +251,7 @@ class TestOrderRequestsAreSigned:
         assert order_signs == [(method, path, sent.content)]
         assert login.call_count == 1
         if name in ("buy_limit", "sell"):
-            _assert_read_only(bp.calls.last.request)
+            assert bp.call_count == 0  # profile_id comes from the session cache
         if uses_quote:
             _assert_read_only(quote.calls.last.request)
         if name == "cancel_fund_order":

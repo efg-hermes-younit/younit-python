@@ -101,6 +101,16 @@ EFG_SUCCESS_ANSWER = {
     },
     "messages": None,
 }
+# Staging, device already active for the same client: empty challenge, still an enrollmentId.
+EFG_ALREADY_ACTIVE_ANSWER = {
+    "data": {
+        "status": "success",
+        "challenge": "",
+        "enrollmentId": "3f2b6c1e-8a4d-4f0b-9c7e-1d2a3b4c5d6e",
+        "deviceId": DEVICE_ID,
+    },
+    "messages": None,
+}
 EFG_TOKEN_ANSWER = {
     "data": {"accessToken": ACCESS_TOKEN, "tokenType": "Bearer", "expiresIn": 300},
     "messages": None,
@@ -141,6 +151,13 @@ class FakeSigner:
     def sign_request(self, method: str, target: str, body: bytes) -> dict[str, str]:
         self.sign_calls.append((method, target, body))
         return dict(SIGNATURE_HEADERS)
+
+
+@pytest.fixture(autouse=True)
+def contract_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover contract 0.1.0: trading token from the signed login."""
+    monkeypatch.setattr(_device, "TOKEN_MODE", "trading")
+    monkeypatch.setattr(_device, "ACTIVATION", "login")
 
 
 @pytest.fixture(autouse=True)
@@ -546,8 +563,22 @@ class TestResponseStyles:
             EFG_ALREADY_ANSWER,
             {"data": {"status": "Already_Enrolled", "device_id": DEVICE_ID}},
             {"status": "ENROLLED", "deviceId": DEVICE_ID},
+            EFG_ALREADY_ACTIVE_ANSWER,
+            {"data": {"status": "Success", "deviceId": DEVICE_ID}, "messages": None},
+            {
+                "data": {"status": "success", "enrollmentId": ENROLLMENT_ID, "deviceId": DEVICE_ID},
+                "messages": None,
+            },
         ],
-        ids=["contract", "efg", "data-snake-case", "top-level-camel-case"],
+        ids=[
+            "contract",
+            "efg",
+            "data-snake-case",
+            "top-level-camel-case",
+            "efg-staging-already-active",
+            "success-without-challenge",
+            "success-without-challenge-with-enrollment-id",
+        ],
     )
     def test_enroll_already_enrolled(
         self,
@@ -629,21 +660,6 @@ class TestResponseStyles:
             ),
             ({"data": {"deviceId": DEVICE_ID}, "messages": None}, "None"),
             (
-                {"data": {"status": "success", "deviceId": DEVICE_ID}, "messages": None},
-                "'success'",
-            ),
-            (
-                {
-                    "data": {
-                        "status": "success",
-                        "enrollmentId": ENROLLMENT_ID,
-                        "deviceId": DEVICE_ID,
-                    },
-                    "messages": None,
-                },
-                "'success'",
-            ),
-            (
                 {
                     "data": {
                         "status": "success",
@@ -654,16 +670,35 @@ class TestResponseStyles:
                 },
                 "'success'",
             ),
+            (
+                {
+                    "data": {"status": "success", "challenge": "", "enrollmentId": ENROLLMENT_ID},
+                    "messages": None,
+                },
+                "'success'",
+            ),
+            (
+                {"data": {"status": "success", "challenge": "", "deviceId": ""}, "messages": None},
+                "'success'",
+            ),
             ({"data": {"status": "enrolled"}, "messages": None}, "'enrolled'"),
+            (
+                {
+                    "data": {"status": "pending", "challenge": "", "deviceId": DEVICE_ID},
+                    "messages": None,
+                },
+                "'pending'",
+            ),
         ],
         ids=[
             "contract",
             "efg",
             "efg-missing",
-            "success-without-challenge",
-            "success-without-challenge-with-enrollment-id",
             "success-without-device-id",
+            "success-empty-challenge-without-device-id",
+            "success-empty-challenge-empty-device-id",
             "enrolled-without-device-id",
+            "pending-empty-challenge",
         ],
     )
     def test_unknown_enroll_status_is_shown(
