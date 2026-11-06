@@ -33,7 +33,9 @@ import httpx
 from pydantic import ValidationError
 
 from younit import _security_class_snapshot
+from younit._device import DeviceBinding, TradingSession
 from younit._environment import PRODUCTION, Environment
+from younit._signer import Signer
 from younit.auth import IdentityProvider, TokenStore
 from younit.config import Settings
 from younit.endpoints import account as _account
@@ -150,6 +152,7 @@ class Client:
         lazy_symbols: bool = False,
         _base_url_override: str | None = None,  # internal/staging use only; not read from env
         _environment: Environment | None = None,  # internal use only; not read from env
+        _signer: Signer | None = None,  # tests and internal use only; not read from env
     ) -> None:
         if _environment is not None and _base_url_override is not None:
             raise ConfigError("Pass either _environment or _base_url_override, not both.")
@@ -212,6 +215,15 @@ class Client:
             streaming_url=environment.streaming_url,
         )
         self._http.auth = BearerTokenAuth(self._authorization, self._refresh_authorization)
+        self._signer: Signer | None = _signer
+        self._device = DeviceBinding(
+            http=self._http,
+            base_url=self._base_url,
+            default_headers=self._default_headers,
+            settings=self._settings,
+            signer=self._get_signer,
+        )
+        self._trading = TradingSession(self._device)
 
         if not lazy_auth:
             self._auth.authenticate()
@@ -233,6 +245,40 @@ class Client:
         """Close the underlying HTTP client and disconnect streaming."""
         self.streaming.disconnect()
         self._http.close()
+
+    # ------------------------------------------------------------------
+    # Public: device binding
+    # ------------------------------------------------------------------
+
+    def _get_signer(self) -> Signer:
+        """Create the signer on first use, so read-only usage never touches it."""
+        if self._signer is None:
+            self._signer = Signer()
+        return self._signer
+
+    def enroll_device(self) -> dict[str, Any]:
+        """Enroll this computer for trading.
+
+        Each account trades from one enrolled computer. Enrolling shows a
+        Windows administrator prompt once; later trading needs no prompt.
+
+        Returns:
+            ``{"device_id": ..., "status": "enrolled"}``.
+
+        Raises:
+            DeviceBindingError: A subclass describing why enrollment failed.
+        """
+        result, token = self._device.enroll()
+        self._trading.set_token(token)
+        return result
+
+    def device_status(self) -> dict[str, Any]:
+        """Local enrollment state plus the signer's chip and key status (no server call)."""
+        status = self._device.local_status()
+        signer_status = self._get_signer().status()
+        status["chip"] = signer_status.get("chip")
+        status["key"] = signer_status.get("key")
+        return status
 
     # ------------------------------------------------------------------
     # Internal helpers

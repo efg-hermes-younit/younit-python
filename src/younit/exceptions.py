@@ -27,7 +27,13 @@ Hierarchy::
         ├── SignerPermissionError  # signer exit 4
         ├── DeviceNotRegistered    # signer exit 5
         ├── ElevationDeclined
-        └── SignerError            # any other signer failure
+        ├── SignerError            # any other signer failure
+        ├── DeviceNotEnrolled      # no local enrollment for trading
+        ├── EnrollmentRateLimited  # too_many_enrollments
+        ├── EnrollmentExpired      # enrollment_expired
+        ├── EnrollmentError        # activation_failed, attestation_rejected
+        ├── DeviceRejected         # device refused for this account
+        └── TradingAuthError       # signed request or trading token refused
 """
 
 from __future__ import annotations
@@ -212,6 +218,45 @@ class ElevationDeclined(DeviceBindingError):  # noqa: N818
 
 class SignerError(DeviceBindingError):
     """Any other signer failure: internal error, bad output or timeout."""
+
+
+class DeviceNotEnrolled(DeviceBindingError):  # noqa: N818
+    """This computer is not enrolled for trading yet."""
+
+
+class EnrollmentRateLimited(DeviceBindingError):  # noqa: N818
+    """Too many enrollment attempts in the last hour.
+
+    Attributes:
+        retry_after: Seconds until the next attempt is allowed, if known.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        exit_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, code=code, exit_code=exit_code)
+        self.retry_after = retry_after
+
+
+class EnrollmentExpired(DeviceBindingError):  # noqa: N818
+    """The enrollment in progress expired or is unknown to the server."""
+
+
+class EnrollmentError(DeviceBindingError):
+    """The server refused the chip proof or the chip's answer."""
+
+
+class DeviceRejected(DeviceBindingError):  # noqa: N818
+    """The server refuses this computer for this account."""
+
+
+class TradingAuthError(DeviceBindingError):
+    """A signed request or the trading token was refused."""
 
 
 # ---------------------------------------------------------------------------
