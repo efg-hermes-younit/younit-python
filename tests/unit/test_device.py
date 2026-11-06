@@ -26,6 +26,7 @@ from younit._environment import Environment
 from younit.client import Client
 from younit.exceptions import (
     APIError,
+    BadRequest,
     DeviceBindingError,
     DeviceNotEnrolled,
     DeviceRejected,
@@ -36,7 +37,9 @@ from younit.exceptions import (
     Forbidden,
     InvalidCredentials,
     NoSecurityChip,
+    ServerError,
     TradingAuthError,
+    Unauthorized,
 )
 
 API = "https://api.binding.test"
@@ -78,6 +81,33 @@ CHALLENGE_ANSWER = {
     "challenge": CHALLENGE,
 }
 ALREADY_ANSWER = {"status": "already_enrolled", "device_id": DEVICE_ID}
+# EFG response style, as answered by staging (contract 0.1.0 in EFG's envelope).
+EFG_CHALLENGE_ANSWER = {
+    "data": {
+        "status": "pending",
+        "enrollmentId": ENROLLMENT_ID,
+        "deviceId": DEVICE_ID,
+        "challenge": CHALLENGE,
+    },
+    "messages": None,
+}
+EFG_ALREADY_ANSWER = {"data": {"status": "enrolled", "deviceId": DEVICE_ID}, "messages": None}
+EFG_SUCCESS_ANSWER = {
+    "data": {
+        "status": "success",
+        "enrollmentId": ENROLLMENT_ID,
+        "deviceId": DEVICE_ID,
+        "challenge": CHALLENGE,
+    },
+    "messages": None,
+}
+EFG_TOKEN_ANSWER = {
+    "data": {"accessToken": ACCESS_TOKEN, "tokenType": "Bearer", "expiresIn": 300},
+    "messages": None,
+}
+STAGING_DEVICE_ENROLLED = "the device is already enrolled"
+STAGING_USER_HAS_DEVICE = "the user already has a device binded"
+STAGING_BAD_SIGNATURE = "the request signature could not be verified"
 SECRETS = (conf.FAKE_API_KEY, ACTIVATION, ACCESS_TOKEN, "fake-signature-value", CHALLENGE)
 SERVER_NOT_ENROLLED_MESSAGE = (
     "The server does not recognise this computer as enrolled. "
@@ -157,6 +187,10 @@ def _seed(state_dir: Path, **entry: Any) -> None:
 
 def _error(status: int, code: str, message: str = "server says no") -> httpx.Response:
     return httpx.Response(status, json={"error": code, "message": message})
+
+
+def _efg_error(status: int, message: str) -> httpx.Response:
+    return httpx.Response(status, json={"data": {}, "messages": [message]})
 
 
 class TestFirstEnrollment:
@@ -428,6 +462,337 @@ class TestErrorMapping:
         with pytest.raises(APIError) as caught:
             client.enroll_device()
         assert not isinstance(caught.value, DeviceBindingError)
+
+
+class TestResponseStyles:
+    """Contract style and EFG style ({"data": {...}, "messages": [...]}) answers."""
+
+    @pytest.mark.parametrize(
+        ("enroll_answer", "token_answer"),
+        [
+            (CHALLENGE_ANSWER, TOKEN_ANSWER),
+            (EFG_CHALLENGE_ANSWER, EFG_TOKEN_ANSWER),
+            (
+                {"data": {**CHALLENGE_ANSWER, "status": "Challenge"}},
+                {"data": TOKEN_ANSWER},
+            ),
+            (
+                {
+                    "status": "PENDING",
+                    "enrollmentId": ENROLLMENT_ID,
+                    "deviceId": DEVICE_ID,
+                    "challenge": CHALLENGE,
+                },
+                {"accessToken": ACCESS_TOKEN, "tokenType": "Bearer", "expiresIn": 300},
+            ),
+            (EFG_SUCCESS_ANSWER, EFG_TOKEN_ANSWER),
+            (
+                {
+                    "data": {
+                        "enrollmentId": ENROLLMENT_ID,
+                        "deviceId": DEVICE_ID,
+                        "challenge": CHALLENGE,
+                    }
+                },
+                EFG_TOKEN_ANSWER,
+            ),
+            (
+                {
+                    "status": "already_enrolled",
+                    "enrollment_id": ENROLLMENT_ID,
+                    "device_id": DEVICE_ID,
+                    "challenge": CHALLENGE,
+                },
+                TOKEN_ANSWER,
+            ),
+        ],
+        ids=[
+            "contract",
+            "efg-staging-pending",
+            "data-snake-case",
+            "top-level-camel-case",
+            "efg-staging-success",
+            "efg-no-status",
+            "challenge-fields-win-over-status",
+        ],
+    )
+    def test_enroll_challenge(
+        self,
+        client: Client,
+        signer: FakeSigner,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+        enroll_answer: dict[str, Any],
+        token_answer: dict[str, Any],
+    ) -> None:
+        respx_mock.post(ENROLL_URL).respond(200, json=enroll_answer)
+        login = respx_mock.post(LOGIN_URL).respond(200, json=token_answer)
+
+        assert client.enroll_device() == {"device_id": DEVICE_ID, "status": "enrolled"}
+
+        sent = login.calls.last.request
+        assert sent.headers["X-Enrollment-Id"] == ENROLLMENT_ID
+        assert sent.headers["X-Activation"] == ACTIVATION
+        assert ("activate", CHALLENGE) in signer.calls
+        entry = _entry(state_dir)
+        assert entry["status"] == "enrolled"
+        assert entry["device_id"] == DEVICE_ID
+        assert client._trading.get_authorization() == f"Bearer {ACCESS_TOKEN}"
+
+    @pytest.mark.parametrize(
+        "enroll_answer",
+        [
+            ALREADY_ANSWER,
+            EFG_ALREADY_ANSWER,
+            {"data": {"status": "Already_Enrolled", "device_id": DEVICE_ID}},
+            {"status": "ENROLLED", "deviceId": DEVICE_ID},
+        ],
+        ids=["contract", "efg", "data-snake-case", "top-level-camel-case"],
+    )
+    def test_enroll_already_enrolled(
+        self,
+        client: Client,
+        signer: FakeSigner,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+        enroll_answer: dict[str, Any],
+    ) -> None:
+        respx_mock.post(ENROLL_URL).respond(200, json=enroll_answer)
+        login = respx_mock.post(LOGIN_URL).respond(200, json=EFG_TOKEN_ANSWER)
+
+        assert client.enroll_device() == {"device_id": DEVICE_ID, "status": "enrolled"}
+
+        sent = login.calls.last.request
+        assert "X-Enrollment-Id" not in sent.headers
+        assert not [c for c in signer.calls if c[0] == "activate"]
+        entry = _entry(state_dir)
+        assert entry["status"] == "enrolled"
+        assert entry["attempts"] == []
+
+    @pytest.mark.parametrize(
+        "token_answer",
+        [
+            TOKEN_ANSWER,
+            EFG_TOKEN_ANSWER,
+            {"data": TOKEN_ANSWER, "messages": []},
+            {"accessToken": ACCESS_TOKEN, "tokenType": "Bearer", "expiresIn": 300},
+        ],
+        ids=["contract", "efg", "data-snake-case", "top-level-camel-case"],
+    )
+    def test_signed_login(
+        self,
+        client: Client,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+        token_answer: dict[str, Any],
+    ) -> None:
+        _seed(state_dir, device_id=DEVICE_ID, status="enrolled", attempts=[])
+        client._device._clock = lambda: 1000.0
+        respx_mock.post(LOGIN_URL).respond(200, json=token_answer)
+
+        token = client._device.login()
+
+        assert token.access_token == ACCESS_TOKEN
+        assert token.token_type == "Bearer"
+        assert token.expires_in == 300
+        assert token.expires_at == 1300.0
+
+    @pytest.mark.parametrize(
+        "token_answer",
+        [
+            {"data": {"accessToken": ACCESS_TOKEN, "tokenType": "Bearer"}},
+            {"data": {}, "messages": None},
+            {"data": {"accessToken": ACCESS_TOKEN, "tokenType": "Bearer", "expiresIn": "300"}},
+        ],
+        ids=["missing-expiry", "empty-data", "expiry-as-string"],
+    )
+    def test_signed_login_missing_fields(
+        self,
+        client: Client,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+        token_answer: dict[str, Any],
+    ) -> None:
+        _seed(state_dir, device_id=DEVICE_ID, status="enrolled", attempts=[])
+        respx_mock.post(LOGIN_URL).respond(200, json=token_answer)
+        with pytest.raises(TradingAuthError) as caught:
+            client._device.login()
+        assert caught.value.code == "bad_response"
+
+    @pytest.mark.parametrize(
+        ("enroll_answer", "shown"),
+        [
+            ({"status": "waiting_for_review", "device_id": DEVICE_ID}, "'waiting_for_review'"),
+            (
+                {"data": {"status": "Rejected", "deviceId": DEVICE_ID}, "messages": None},
+                "'Rejected'",
+            ),
+            ({"data": {"deviceId": DEVICE_ID}, "messages": None}, "None"),
+            (
+                {"data": {"status": "success", "deviceId": DEVICE_ID}, "messages": None},
+                "'success'",
+            ),
+            (
+                {
+                    "data": {
+                        "status": "success",
+                        "enrollmentId": ENROLLMENT_ID,
+                        "deviceId": DEVICE_ID,
+                    },
+                    "messages": None,
+                },
+                "'success'",
+            ),
+            (
+                {
+                    "data": {
+                        "status": "success",
+                        "enrollmentId": ENROLLMENT_ID,
+                        "challenge": CHALLENGE,
+                    },
+                    "messages": None,
+                },
+                "'success'",
+            ),
+            ({"data": {"status": "enrolled"}, "messages": None}, "'enrolled'"),
+        ],
+        ids=[
+            "contract",
+            "efg",
+            "efg-missing",
+            "success-without-challenge",
+            "success-without-challenge-with-enrollment-id",
+            "success-without-device-id",
+            "enrolled-without-device-id",
+        ],
+    )
+    def test_unknown_enroll_status_is_shown(
+        self,
+        client: Client,
+        respx_mock: respx.MockRouter,
+        enroll_answer: dict[str, Any],
+        shown: str,
+    ) -> None:
+        respx_mock.post(ENROLL_URL).respond(200, json=enroll_answer)
+        with pytest.raises(EnrollmentError) as caught:
+            client.enroll_device()
+        assert type(caught.value) is EnrollmentError
+        assert caught.value.code == "bad_response"
+        assert f"status {shown}" in caught.value.message
+
+    def test_efg_challenge_without_enrollment_id_is_incomplete(
+        self, client: Client, respx_mock: respx.MockRouter
+    ) -> None:
+        answer = {"data": {"status": "pending", "deviceId": DEVICE_ID, "challenge": CHALLENGE}}
+        respx_mock.post(ENROLL_URL).respond(200, json=answer)
+        with pytest.raises(EnrollmentError, match="Incomplete enrollment answer"):
+            client.enroll_device()
+
+    @pytest.mark.parametrize("style", ["contract", "efg"])
+    @pytest.mark.parametrize(
+        ("status", "code", "phrase"),
+        [
+            (400, "chip_other_client", STAGING_DEVICE_ENROLLED),
+            (400, "client_has_device", STAGING_USER_HAS_DEVICE),
+        ],
+    )
+    def test_enroll_errors(
+        self,
+        client: Client,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+        style: str,
+        status: int,
+        code: str,
+        phrase: str,
+    ) -> None:
+        answer = _error(status, code, phrase) if style == "contract" else _efg_error(status, phrase)
+        respx_mock.post(ENROLL_URL).mock(return_value=answer)
+        with pytest.raises(DeviceRejected) as caught:
+            client.enroll_device()
+        assert caught.value.code == code
+        assert "cannot be used" in caught.value.message
+        assert phrase in caught.value.message
+        assert "status" not in _entry(state_dir)
+
+    def test_efg_phrases_match_case_insensitively(
+        self, client: Client, respx_mock: respx.MockRouter
+    ) -> None:
+        respx_mock.post(ENROLL_URL).mock(
+            return_value=_efg_error(400, "  The User Already Has A Device BINDED ")
+        )
+        with pytest.raises(DeviceRejected) as caught:
+            client.enroll_device()
+        assert caught.value.code == "client_has_device"
+
+    def test_exact_staging_error_shapes(
+        self, client: Client, state_dir: Path, respx_mock: respx.MockRouter
+    ) -> None:
+        enroll = respx_mock.post(ENROLL_URL).mock(
+            side_effect=[
+                httpx.Response(400, json={"data": {}, "messages": [STAGING_DEVICE_ENROLLED]}),
+                httpx.Response(400, json={"data": {}, "messages": [STAGING_USER_HAS_DEVICE]}),
+            ]
+        )
+        with pytest.raises(DeviceRejected) as first:
+            client.enroll_device()
+        with pytest.raises(DeviceRejected) as second:
+            client.enroll_device()
+        assert (first.value.code, second.value.code) == ("chip_other_client", "client_has_device")
+        assert enroll.call_count == 2
+
+        _seed(state_dir, device_id=DEVICE_ID, status="enrolled", attempts=[])
+        respx_mock.post(LOGIN_URL).respond(
+            401, json={"data": {}, "messages": [STAGING_BAD_SIGNATURE]}
+        )
+        with pytest.raises(TradingAuthError) as caught:
+            client._trading.get_token()
+        assert caught.value.code == "bad_signature"
+        assert caught.value.message == STAGING_BAD_SIGNATURE
+
+    @pytest.mark.parametrize("style", ["contract", "efg"])
+    def test_login_bad_signature(
+        self, client: Client, state_dir: Path, respx_mock: respx.MockRouter, style: str
+    ) -> None:
+        _seed(state_dir, device_id=DEVICE_ID, status="enrolled", attempts=[])
+        answer = (
+            _error(401, "bad_signature", STAGING_BAD_SIGNATURE)
+            if style == "contract"
+            else _efg_error(401, STAGING_BAD_SIGNATURE)
+        )
+        respx_mock.post(LOGIN_URL).mock(return_value=answer)
+        with pytest.raises(TradingAuthError) as caught:
+            client._trading.get_token()
+        assert caught.value.code == "bad_signature"
+        assert caught.value.message == STAGING_BAD_SIGNATURE
+        assert _entry(state_dir)["status"] == "enrolled"
+
+    @pytest.mark.parametrize(
+        ("status", "error"), [(400, BadRequest), (401, Unauthorized), (500, ServerError)]
+    )
+    def test_unknown_efg_message_on_enroll_keeps_http_mapping(
+        self,
+        client: Client,
+        respx_mock: respx.MockRouter,
+        status: int,
+        error: type[APIError],
+    ) -> None:
+        respx_mock.post(ENROLL_URL).mock(return_value=_efg_error(status, "something new happened"))
+        with pytest.raises(error) as caught:
+            client.enroll_device()
+        assert type(caught.value) is error
+        assert not isinstance(caught.value, DeviceBindingError)
+        assert "something new happened" in caught.value.message
+
+    def test_unknown_efg_message_on_login_keeps_http_mapping(
+        self, client: Client, state_dir: Path, respx_mock: respx.MockRouter
+    ) -> None:
+        _seed(state_dir, device_id=DEVICE_ID, status="enrolled", attempts=[])
+        respx_mock.post(LOGIN_URL).mock(return_value=_efg_error(403, "account is locked"))
+        with pytest.raises(Forbidden) as caught:
+            client._trading.get_token()
+        assert "account is locked" in caught.value.message
+        assert _entry(state_dir)["status"] == "enrolled"
 
 
 class TestElevationDeclined:

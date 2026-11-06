@@ -24,14 +24,18 @@ from unit.test_device import (
     ACCESS_TOKEN,
     API,
     CHALLENGE_ANSWER,
+    EFG_TOKEN_ANSWER,
     ENROLL_URL,
     ENV,
     LOGIN_URL,
     NOW,
     SECRETS,
     SERVER_NOT_ENROLLED_MESSAGE,
+    STAGING_BAD_SIGNATURE,
+    STAGING_DEVICE_ENROLLED,
     TOKEN_ANSWER,
     FakeSigner,
+    _efg_error,
     _entry,
     _error,
     _seed,
@@ -40,7 +44,7 @@ from younit import _device, _state
 from younit import http as http_module
 from younit._device import ORDER_ROUTES, SigningPolicy, needs_signing
 from younit.client import Client
-from younit.exceptions import DeviceNotEnrolled, DeviceRejected, TradingAuthError
+from younit.exceptions import BadRequest, DeviceNotEnrolled, DeviceRejected, TradingAuthError
 from younit.http import BearerTokenAuth, execute_with_retry
 
 READ_ONLY_AUTH = f"Bearer {conf.FAKE_CLIENT_TOKEN}"
@@ -483,6 +487,81 @@ class TestOrderErrors:
         with pytest.raises(Exception, match="gateway rejected") as caught:
             make_client().cancel_fund_order(789)
         assert type(caught.value).__name__ == "APIError"
+
+
+@pytest.mark.usefixtures("enrolled")
+class TestOrderErrorsEfgStyle:
+    """EFG style order refusals: {"data": {}, "messages": [...]}."""
+
+    @pytest.mark.parametrize("style", ["contract", "efg"])
+    def test_bad_signature(
+        self, make_client: Callable[..., Client], respx_mock: respx.MockRouter, style: str
+    ) -> None:
+        respx_mock.post(LOGIN_URL).respond(200, json=EFG_TOKEN_ANSWER)
+        answer = (
+            _error(401, "bad_signature", STAGING_BAD_SIGNATURE)
+            if style == "contract"
+            else httpx.Response(401, json={"data": {}, "messages": [STAGING_BAD_SIGNATURE]})
+        )
+        order = respx_mock.post(f"{API}/api/v1/orders/normal/123/cancel").mock(return_value=answer)
+        with pytest.raises(TradingAuthError) as caught:
+            make_client().cancel_order(123)
+        assert caught.value.code == "bad_signature"
+        assert caught.value.message == STAGING_BAD_SIGNATURE
+        assert order.call_count == 1
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_unknown_message_keeps_placeholder_with_server_text(
+        self, make_client: Callable[..., Client], respx_mock: respx.MockRouter, status: int
+    ) -> None:
+        respx_mock.post(LOGIN_URL).respond(200, json=TOKEN_ANSWER)
+        respx_mock.post(f"{API}/api/v1/orders/fund/789/cancel").mock(
+            return_value=_efg_error(status, "profile is suspended")
+        )
+        with pytest.raises(DeviceNotEnrolled) as caught:
+            make_client().cancel_fund_order(789)
+        assert caught.value.code == "order_refused"
+        assert caught.value.message == (
+            "The server refused this order: this computer must be enrolled to trade. "
+            "Call client.enroll_device(). Server message: profile is suspended"
+        )
+        assert caught.value.status_code == status
+
+    def test_efg_answer_without_messages_keeps_the_plain_placeholder(
+        self, make_client: Callable[..., Client], respx_mock: respx.MockRouter
+    ) -> None:
+        respx_mock.post(LOGIN_URL).respond(200, json=TOKEN_ANSWER)
+        respx_mock.post(f"{API}/api/v1/orders/normal/123/cancel").respond(
+            403, json={"data": {}, "messages": None}
+        )
+        with pytest.raises(DeviceNotEnrolled) as caught:
+            make_client().cancel_order(123)
+        assert caught.value.message == (
+            "The server refused this order: this computer must be enrolled to trade. "
+            "Call client.enroll_device()."
+        )
+
+    def test_unknown_message_on_other_status_keeps_http_mapping(
+        self, make_client: Callable[..., Client], respx_mock: respx.MockRouter
+    ) -> None:
+        respx_mock.post(LOGIN_URL).respond(200, json=TOKEN_ANSWER)
+        respx_mock.post(f"{API}/api/v1/orders/normal/123/cancel").mock(
+            return_value=_efg_error(400, "order not found")
+        )
+        with pytest.raises(BadRequest) as caught:
+            make_client().cancel_order(123)
+        assert "order not found" in caught.value.message
+
+    def test_device_already_enrolled_phrase_maps_on_orders(
+        self, make_client: Callable[..., Client], respx_mock: respx.MockRouter
+    ) -> None:
+        respx_mock.post(LOGIN_URL).respond(200, json=TOKEN_ANSWER)
+        respx_mock.post(f"{API}/api/v1/orders/normal/123/cancel").mock(
+            return_value=_efg_error(400, STAGING_DEVICE_ENROLLED)
+        )
+        with pytest.raises(DeviceRejected) as caught:
+            make_client().cancel_order(123)
+        assert caught.value.code == "chip_other_client"
 
 
 class TestReadOnlyUnchanged:

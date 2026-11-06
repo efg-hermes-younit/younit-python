@@ -1,6 +1,8 @@
 """Internal: device enrollment, the signed trading login and per-request signing.
 
 Contract v0.1.0. Phase 1: only the six order endpoints are signed by default.
+Server answers are read in the contract style and in EFG's response style
+({"data": {...}, "messages": [...]}, camelCase fields).
 """
 
 from __future__ import annotations
@@ -148,27 +150,74 @@ class TradingToken:
     expires_at: float  # time.monotonic() deadline
 
 
-def _contract_code(response: httpx.Response) -> str | None:
+# Staging wording (EFG response style) as of 2026-11-06, matched case-insensitively.
+# To be replaced by codes if the server adds them.
+_MESSAGE_CODES: dict[str, str] = {
+    "the user already has a device binded": "client_has_device",
+    "the device is already enrolled": "chip_other_client",
+    "the request signature could not be verified": "bad_signature",
+}
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any] | None:
     try:
         payload = response.json()
     except ValueError:
         return None
-    code = payload.get("error") if isinstance(payload, dict) else None
-    return code if isinstance(code, str) else None
+    return payload if isinstance(payload, dict) else None
+
+
+def _unwrap(payload: dict[str, Any]) -> dict[str, Any]:
+    """EFG style wraps fields in {"data": {...}}; the contract style puts them at the top."""
+    data = payload.get("data")
+    return data if isinstance(data, dict) else payload
+
+
+def _field(fields: dict[str, Any], name: str) -> Any:  # noqa: ANN401
+    """Read a snake_case field, or its camelCase spelling."""
+    value = fields.get(name)
+    if value is None:
+        head, *rest = name.split("_")
+        value = fields.get(head + "".join(part.title() for part in rest))
+    return value
+
+
+def _first_message(payload: dict[str, Any]) -> str | None:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return None
+    return next((m for m in messages if isinstance(m, str) and m.strip()), None)
+
+
+def _server_error(response: httpx.Response) -> tuple[str | None, str | None]:
+    """Return (code, message) from a contract or EFG style error answer."""
+    payload = _json_object(response)
+    if payload is None:
+        return None, None
+    fields = _unwrap(payload)
+    code = fields.get("error", payload.get("error"))
+    if isinstance(code, str):
+        message = fields.get("message", payload.get("message"))
+        return code, message if isinstance(message, str) and message else None
+    text = _first_message(payload)
+    if text is None:
+        return None, None
+    return _MESSAGE_CODES.get(text.strip().lower()), text
+
+
+def _contract_code(response: httpx.Response) -> str | None:
+    return _server_error(response)[0]
 
 
 def _raise_server_error(response: httpx.Response) -> None:
     """Raise the exception for a contract error answer; fall back to the HTTP mapping."""
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = None
-    code = payload.get("error") if isinstance(payload, dict) else None
-    message = payload.get("message") if isinstance(payload, dict) else None
-    if not isinstance(code, str):
+    code, message = _server_error(response)
+    if code is None:
+        # raise_for_status puts the server's "messages" text in the exception message.
         raise_for_status(response)
-        raise DeviceBindingError(f"Unexpected HTTP {response.status_code} from the server.")
-    message = message if isinstance(message, str) and message else code
+        detail = f": {message}" if message else ""
+        raise DeviceBindingError(f"Unexpected HTTP {response.status_code} from the server{detail}.")
+    message = message or code
 
     if code == "too_many_enrollments":
         raise EnrollmentRateLimited(message, code=code)
@@ -192,6 +241,48 @@ def _raise_server_error(response: httpx.Response) -> None:
         raise TradingAuthError(f"{message}{hint}", code=code)
     raise_for_status(response)
     raise DeviceBindingError(message, code=code)
+
+
+_ALREADY_ENROLLED_STATUSES = frozenset({"already_enrolled", "enrolled"})
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _parse_enroll_answer(response: httpx.Response) -> dict[str, Any]:
+    """Normalise a contract or EFG style enroll answer to the contract field names.
+
+    The fields decide the flow, not the status word: staging answers a challenge
+    with status "success", the contract with "challenge".
+    """
+    payload = _json_object(response)
+    if payload is None:
+        raise EnrollmentError("Unexpected enrollment answer.", code="bad_response")
+    fields = _unwrap(payload)
+    status = _field(fields, "status")
+    device_id = _field(fields, "device_id")
+    enrollment_id = _field(fields, "enrollment_id")
+    challenge = _field(fields, "challenge")
+    already = isinstance(status, str) and status.lower() in _ALREADY_ENROLLED_STATUSES
+
+    if _is_text(challenge) and _is_text(enrollment_id):
+        if _is_text(device_id):
+            return {
+                "status": "challenge",
+                "device_id": device_id,
+                "enrollment_id": enrollment_id,
+                "challenge": challenge,
+            }
+    elif already and _is_text(device_id):
+        return {"status": "already_enrolled", "device_id": device_id}
+
+    partial = already or _is_text(challenge) or _is_text(enrollment_id)
+    problem = "Incomplete" if partial else "Unexpected"
+    shown = repr(status)
+    if len(shown) > 80:
+        shown = shown[:77] + "..."
+    raise EnrollmentError(f"{problem} enrollment answer: status {shown}.", code="bad_response")
 
 
 class DeviceBinding:
@@ -353,18 +444,7 @@ class DeviceBinding:
         if not response.is_success:
             _raise_server_error(response)
         raise_for_status(response)
-        answer = response.json()
-        if not isinstance(answer, dict) or answer.get("status") not in (
-            "challenge",
-            "already_enrolled",
-        ):
-            raise EnrollmentError("Unexpected enrollment answer.", code="bad_response")
-        required: tuple[str, ...] = ("device_id",)
-        if answer["status"] == "challenge":
-            required = ("device_id", "enrollment_id", "challenge")
-        if not all(isinstance(answer.get(k), str) and answer[k] for k in required):
-            raise EnrollmentError("Incomplete enrollment answer.", code="bad_response")
-        return answer
+        return _parse_enroll_answer(response)
 
     def _login_target(self) -> str:
         return urlsplit(self._base_url).path.rstrip("/") + SIGNED_LOGIN_PATH
@@ -401,15 +481,13 @@ class DeviceBinding:
         return self._parse_token(response)
 
     def _parse_token(self, response: httpx.Response) -> TradingToken:
-        try:
-            payload = response.json()
-        except ValueError:
-            payload = None
-        if not isinstance(payload, dict):
+        payload = _json_object(response)
+        if payload is None:
             raise TradingAuthError("The login answer was not a JSON object.", code="bad_response")
-        token = payload.get("access_token")
-        token_type = payload.get("token_type")
-        expires_in = payload.get("expires_in")
+        fields = _unwrap(payload)
+        token = _field(fields, "access_token")
+        token_type = _field(fields, "token_type")
+        expires_in = _field(fields, "expires_in")
         if (
             not isinstance(token, str)
             or not token
@@ -564,7 +642,7 @@ class TradingAuth(httpx.Auth):
     def _raise_for_refusal(self, request: httpx.Request, response: httpx.Response) -> None:
         if response.is_success:
             return
-        code = _contract_code(response)
+        code, text = _server_error(response)
         if code is not None:
             if code in _UNENROLL_CODES:
                 self._binding._clear_enrolled()
@@ -573,8 +651,11 @@ class TradingAuth(httpx.Auth):
         path = _relative_path(request, self._base_path)
         # Phase 1 placeholder: exact server answers are to be confirmed on staging.
         if response.status_code in (401, 403) and is_order_route(request.method, path):
+            message = _ORDER_REFUSED_MESSAGE
+            if text is not None:
+                message = f"{message} Server message: {text}"
             raise DeviceNotEnrolled(
-                _ORDER_REFUSED_MESSAGE,
+                message,
                 code="order_refused",
                 status_code=response.status_code,
                 response_body=response.text,
