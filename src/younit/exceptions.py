@@ -20,7 +20,14 @@ Hierarchy::
     │   ├── InsufficientFunds
     │   └── InvalidOrder
     ├── InvalidSymbol
-    └── ConfigError
+    ├── ConfigError
+    └── DeviceBindingError
+        ├── SignerUnavailable
+        ├── NoSecurityChip         # signer exit 3
+        ├── SignerPermissionError  # signer exit 4
+        ├── DeviceNotRegistered    # signer exit 5
+        ├── ElevationDeclined
+        └── SignerError            # any other signer failure
 """
 
 from __future__ import annotations
@@ -160,6 +167,51 @@ class InvalidSymbol(EFGError):  # noqa: N818
 
 class ConfigError(EFGError):
     """Required configuration is missing or invalid."""
+
+
+# ---------------------------------------------------------------------------
+# Device binding errors (younit-signer)
+# ---------------------------------------------------------------------------
+
+
+class DeviceBindingError(EFGError):
+    """Base class for device binding failures reported by or about the signer.
+
+    Attributes:
+        code: The signer's error code, if it reported one.
+        exit_code: The signer's exit code, if it ran.
+    """
+
+    def __init__(
+        self, message: str, *, code: str | None = None, exit_code: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+
+
+class SignerUnavailable(DeviceBindingError):  # noqa: N818
+    """The signer executable is missing, or this platform is not supported yet."""
+
+
+class NoSecurityChip(DeviceBindingError):  # noqa: N818
+    """No TPM security chip was found on this device (signer exit 3)."""
+
+
+class SignerPermissionError(DeviceBindingError):
+    """No permission to use the security chip (signer exit 4)."""
+
+
+class DeviceNotRegistered(DeviceBindingError):  # noqa: N818
+    """This device has no signing key yet (signer exit 5)."""
+
+
+class ElevationDeclined(DeviceBindingError):  # noqa: N818
+    """The user declined the Windows administrator prompt."""
+
+
+class SignerError(DeviceBindingError):
+    """Any other signer failure: internal error, bad output or timeout."""
 
 
 # ---------------------------------------------------------------------------
