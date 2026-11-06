@@ -221,7 +221,25 @@ class SignerError(DeviceBindingError):
 
 
 class DeviceNotEnrolled(DeviceBindingError):  # noqa: N818
-    """This computer is not enrolled for trading yet."""
+    """This computer is not enrolled for trading yet.
+
+    Attributes:
+        status_code: The HTTP status, when the server refused an order.
+        response_body: The raw response body, when the server refused an order.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        exit_code: int | None = None,
+        status_code: int | None = None,
+        response_body: str = "",
+    ) -> None:
+        super().__init__(message, code=code, exit_code=exit_code)
+        self.status_code = status_code
+        self.response_body = response_body
 
 
 class EnrollmentRateLimited(DeviceBindingError):  # noqa: N818

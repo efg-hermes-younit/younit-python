@@ -1,15 +1,17 @@
-"""Internal: device enrollment and the signed trading login (contract v0.1.0).
+"""Internal: device enrollment, the signed trading login and per-request signing.
 
-Not used for orders yet.
+Contract v0.1.0. Phase 1: only the six order endpoints are signed by default.
 """
 
 from __future__ import annotations
 
+import enum
 import json
 import os
+import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,7 +36,7 @@ from younit.exceptions import (
     SignerPermissionError,
     TradingAuthError,
 )
-from younit.http import raise_for_status
+from younit.http import BearerTokenAuth, raise_for_status
 from younit.logging import get_logger
 
 _log = get_logger(__name__)
@@ -42,6 +44,52 @@ _log = get_logger(__name__)
 ENROLL_PATH = "/api/public-keys/devices/enroll"
 # Contract proposal (CONTRACT.md section 4); to be confirmed with the server team.
 SIGNED_LOGIN_PATH = "/v1/token"
+READ_ONLY_LOGIN_PATH = "/api/public-keys/token"
+
+
+class SigningPolicy(enum.Enum):
+    """Which API requests carry the trading token and a chip signature."""
+
+    ORDERS_ONLY = "orders_only"
+    ALL = "all"
+
+
+ORDER_ROUTES: tuple[tuple[str, str], ...] = (
+    ("POST", "/api/v1/orders/normal"),
+    ("PATCH", "/api/v1/orders/normal/{orderId}"),
+    ("POST", "/api/v1/orders/normal/{orderId}/cancel"),
+    ("POST", "/api/v1/orders/fund"),
+    ("PATCH", "/api/v1/orders/fund/{orderId}"),
+    ("POST", "/api/v1/orders/fund/{orderId}/cancel"),
+)
+_ORDER_ROUTE_PATTERNS = tuple(
+    (method, re.compile(re.sub(r"\\\{[^}]+\\\}", "[^/]+", re.escape(template)) + r"\Z"))
+    for method, template in ORDER_ROUTES
+)
+_NEVER_SIGNED_PATHS = frozenset({READ_ONLY_LOGIN_PATH, ENROLL_PATH, SIGNED_LOGIN_PATH})
+_REFRESH_CODES = frozenset({"token_expired", "invalid_token"})
+_ORDER_REFUSED_MESSAGE = (
+    "The server refused this order: this computer must be enrolled to trade. "
+    "Call client.enroll_device()."
+)
+_ENROLLING_NOW_MESSAGE = (
+    "This computer is not enrolled for trading. Enrolling now; "
+    "Windows will ask for administrator permission once."
+)
+
+
+def is_order_route(method: str, path: str) -> bool:
+    """True for the six order endpoints (path relative to the API base, no query)."""
+    method = method.upper()
+    return any(m == method and p.match(path) for m, p in _ORDER_ROUTE_PATTERNS)
+
+
+def needs_signing(method: str, path: str, policy: SigningPolicy) -> bool:
+    """Whether a request (path relative to the API base, no query) must be signed."""
+    if policy is SigningPolicy.ALL:
+        return path not in _NEVER_SIGNED_PATHS
+    return is_order_route(method, path)
+
 
 _LOGIN_BODY = b"{}"
 _MAX_ATTEMPTS_PER_HOUR = 3
@@ -93,6 +141,15 @@ class TradingToken:
     token_type: str
     expires_in: int
     expires_at: float  # time.monotonic() deadline
+
+
+def _contract_code(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    code = payload.get("error") if isinstance(payload, dict) else None
+    return code if isinstance(code, str) else None
 
 
 def _raise_server_error(response: httpx.Response) -> None:
@@ -421,8 +478,20 @@ class TradingSession:
     def set_token(self, token: TradingToken) -> None:
         self._token = token
 
+    def invalidate(self) -> None:
+        """Drop the cached token so the next call logs in again."""
+        self._token = None
+
+    def get_authorization(self) -> str:
+        """Return the Authorization header value for the trading token."""
+        token = self._valid_token()
+        return f"{token.token_type} {token.access_token}"
+
     def get_token(self) -> str:
         """Return a valid trading token, logging in when under 30 s remain."""
+        return self._valid_token().access_token
+
+    def _valid_token(self) -> TradingToken:
         if not self._binding.is_enrolled():
             self._token = None
             raise DeviceNotEnrolled(_NOT_ENROLLED_MESSAGE, code="not_enrolled")
@@ -434,4 +503,107 @@ class TradingSession:
                 self._token = None
                 raise
             self._token = token
-        return token.access_token
+        return token
+
+
+class TradingAuth(httpx.Auth):
+    """Sign one request with the chip and attach the trading token."""
+
+    requires_request_body = True
+    requires_response_body = True
+
+    def __init__(
+        self,
+        *,
+        session: TradingSession,
+        binding: DeviceBinding,
+        signer: Callable[[], Signer],
+        enroll: Callable[[], object],
+        base_path: str,
+    ) -> None:
+        self._session = session
+        self._binding = binding
+        self._signer = signer
+        self._enroll = enroll
+        self._base_path = base_path
+
+    def _authorization(self) -> str:
+        if not self._binding.is_enrolled():
+            _log.info(_ENROLLING_NOW_MESSAGE)
+            self._enroll()
+        return self._session.get_authorization()
+
+    def _sign(self, request: httpx.Request, authorization: str) -> None:
+        # Sign the exact target and bytes that go on the wire.
+        target = request.url.raw_path.decode("ascii")
+        headers = self._signer().sign_request(request.method, target, request.content)
+        request.headers["Authorization"] = authorization
+        request.headers.update(headers)
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        self._sign(request, self._authorization())
+        response = yield request
+        if response.status_code == 401 and _contract_code(response) in _REFRESH_CODES:
+            self._session.invalidate()
+            self._sign(request, self._authorization())
+            response = yield request
+        self._raise_for_refusal(request, response)
+
+    def _raise_for_refusal(self, request: httpx.Request, response: httpx.Response) -> None:
+        if response.is_success:
+            return
+        code = _contract_code(response)
+        if code is not None:
+            if code in ("device_not_enrolled", "device_revoked"):
+                self._binding._clear_enrolled()
+                self._session.invalidate()
+            _raise_server_error(response)
+        path = _relative_path(request, self._base_path)
+        # Phase 1 placeholder: exact server answers are to be confirmed on staging.
+        if response.status_code in (401, 403) and is_order_route(request.method, path):
+            raise DeviceNotEnrolled(
+                _ORDER_REFUSED_MESSAGE,
+                code="order_refused",
+                status_code=response.status_code,
+                response_body=response.text,
+            )
+
+
+def _relative_path(request: httpx.Request, base_path: str) -> str:
+    path = request.url.path
+    if base_path and path.startswith(base_path):
+        path = path[len(base_path) :] or "/"
+    return path
+
+
+class RequestAuth(httpx.Auth):
+    """Route each request to the trading signature or the read-only token."""
+
+    requires_request_body = True
+    requires_response_body = True
+
+    def __init__(
+        self,
+        *,
+        read_only: BearerTokenAuth,
+        trading: TradingAuth,
+        policy: SigningPolicy,
+        api_base_url: str,
+    ) -> None:
+        parts = urlsplit(api_base_url)
+        self._read_only = read_only
+        self._trading = trading
+        self._policy = policy
+        self._api_netloc = parts.netloc.lower()
+        self._base_path = parts.path.rstrip("/")
+
+    def _needs_signing(self, request: httpx.Request) -> bool:
+        if request.url.netloc.decode("ascii").lower() != self._api_netloc:
+            return False
+        return needs_signing(request.method, _relative_path(request, self._base_path), self._policy)
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if self._needs_signing(request):
+            yield from self._trading.auth_flow(request)
+        else:
+            yield from self._read_only.auth_flow(request)

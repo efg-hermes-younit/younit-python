@@ -15,6 +15,8 @@ import httpx
 import pytest
 
 import younit.client as client_module
+from unit.test_device import FakeSigner
+from younit._device import TradingToken
 from younit.auth import _TokenRecord
 from younit.client import Client
 from younit.enums import OperationType, OrderExpireTerm
@@ -233,13 +235,18 @@ def _make_client(respx_mock, raw_stocks=RAW_STOCKS) -> Client:
     respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/1", name="market_stocks").mock(
         return_value=httpx.Response(200, json=raw_stocks)
     )
-    return Client(
+    client = Client(
         trading_id=conf.FAKE_TRADING_ID,
         api_key=conf.FAKE_API_KEY,
         lazy_auth=True,
         lazy_symbols=True,
         _base_url_override=FAKE_BASE_URL,
+        _signer=FakeSigner(),  # type: ignore[arg-type]
     )
+    # Order endpoints are signed; enroll in memory so these tests stay about orders.
+    client._device.is_enrolled = lambda: True  # type: ignore[method-assign]
+    client._trading.set_token(TradingToken("fake-trading-token", "Bearer", 300, float("inf")))
+    return client
 
 
 class TestAuthentication:

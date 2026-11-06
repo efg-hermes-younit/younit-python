@@ -27,13 +27,20 @@ import threading
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import ValidationError
 
 from younit import _security_class_snapshot
-from younit._device import DeviceBinding, TradingSession
+from younit._device import (
+    DeviceBinding,
+    RequestAuth,
+    SigningPolicy,
+    TradingAuth,
+    TradingSession,
+)
 from younit._environment import PRODUCTION, Environment
 from younit._signer import Signer
 from younit.auth import IdentityProvider, TokenStore
@@ -153,6 +160,7 @@ class Client:
         _base_url_override: str | None = None,  # internal/staging use only; not read from env
         _environment: Environment | None = None,  # internal use only; not read from env
         _signer: Signer | None = None,  # tests and internal use only; not read from env
+        _signing_policy: SigningPolicy = SigningPolicy.ORDERS_ONLY,  # code only; not from env
     ) -> None:
         if _environment is not None and _base_url_override is not None:
             raise ConfigError("Pass either _environment or _base_url_override, not both.")
@@ -214,7 +222,6 @@ class Client:
             profile_id_getter=self._get_profile_id,
             streaming_url=environment.streaming_url,
         )
-        self._http.auth = BearerTokenAuth(self._authorization, self._refresh_authorization)
         self._signer: Signer | None = _signer
         self._device = DeviceBinding(
             http=self._http,
@@ -224,6 +231,18 @@ class Client:
             signer=self._get_signer,
         )
         self._trading = TradingSession(self._device)
+        self._http.auth = RequestAuth(
+            read_only=BearerTokenAuth(self._authorization, self._refresh_authorization),
+            trading=TradingAuth(
+                session=self._trading,
+                binding=self._device,
+                signer=self._get_signer,
+                enroll=self.enroll_device,
+                base_path=urlsplit(self._base_url).path.rstrip("/"),
+            ),
+            policy=_signing_policy,
+            api_base_url=self._base_url,
+        )
 
         if not lazy_auth:
             self._auth.authenticate()
