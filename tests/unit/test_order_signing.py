@@ -29,6 +29,7 @@ from unit.test_device import (
     LOGIN_URL,
     NOW,
     SECRETS,
+    SERVER_NOT_ENROLLED_MESSAGE,
     TOKEN_ANSWER,
     FakeSigner,
     _entry,
@@ -432,6 +433,45 @@ class TestOrderErrors:
         with pytest.raises(DeviceRejected):
             client.cancel_fund_order(789)
         assert "status" not in _entry(state_dir)
+
+    def test_device_not_enrolled_on_place_order_then_enrolls_again(
+        self,
+        make_client: Callable[..., Client],
+        signer: SigningFake,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        _buying_power(respx_mock)
+        login = respx_mock.post(LOGIN_URL).respond(200, json=TOKEN_ANSWER)
+        enroll = respx_mock.post(ENROLL_URL).respond(200, json=CHALLENGE_ANSWER)
+        order = respx_mock.post(f"{API}/api/v1/orders/normal").mock(
+            side_effect=[_error(403, "device_not_enrolled"), httpx.Response(200, json=PLACED)]
+        )
+        client = make_client()
+
+        with pytest.raises(DeviceNotEnrolled) as caught:
+            client.buy("COMI", 1, confirm=False)
+        assert caught.value.message == SERVER_NOT_ENROLLED_MESSAGE
+        assert caught.value.code == "device_not_enrolled"
+        assert caught.value.status_code == 403
+        assert "server says no" in caught.value.response_body
+        assert order.call_count == 1
+        assert "status" not in _entry(state_dir)
+        assert enroll.call_count == 0
+
+        assert client.buy("COMI", 1, confirm=False).order_id == 1001
+        assert enroll.call_count == 1
+        assert order.call_count == 2
+        assert login.call_count == 2
+        assert _entry(state_dir)["status"] == "enrolled"
+        enroll_at = next(i for i, c in enumerate(respx_mock.calls) if c.request.url == ENROLL_URL)
+        resent_at = max(
+            i
+            for i, c in enumerate(respx_mock.calls)
+            if c.request.url == f"{API}/api/v1/orders/normal"
+        )
+        assert enroll_at < resent_at
+        _assert_signed(order.calls.last.request, signer)
 
     def test_html_gateway_page_keeps_api_error(
         self, make_client: Callable[..., Client], respx_mock: respx.MockRouter

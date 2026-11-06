@@ -103,6 +103,10 @@ _NOT_ENROLLED_MESSAGE = (
 _REJECTED_MESSAGE = (
     "This computer cannot be used for trading on this account. Please contact support."
 )
+_SERVER_NOT_ENROLLED_MESSAGE = (
+    "The server does not recognise this computer as enrolled. "
+    "Call client.enroll_device() to enroll it again."
+)
 _CLOCK_HINT = " Check that this computer's clock is set correctly."
 
 _REJECTED_CODES = frozenset(
@@ -111,9 +115,10 @@ _REJECTED_CODES = frozenset(
         "chip_other_client",
         "device_other_client",
         "device_revoked",
-        "device_not_enrolled",
     }
 )
+# Server answers that end the local enrollment.
+_UNENROLL_CODES = frozenset({"device_not_enrolled", "device_revoked"})
 _TRADING_AUTH_CODES = frozenset(
     {
         "signature_required",
@@ -171,6 +176,13 @@ def _raise_server_error(response: httpx.Response) -> None:
         raise EnrollmentExpired(message, code=code)
     if code in ("activation_failed", "attestation_rejected"):
         raise EnrollmentError(message, code=code)
+    if code == "device_not_enrolled":
+        raise DeviceNotEnrolled(
+            _SERVER_NOT_ENROLLED_MESSAGE,
+            code=code,
+            status_code=response.status_code,
+            response_body=response.text,
+        )
     if code in _REJECTED_CODES:
         raise DeviceRejected(f"{_REJECTED_MESSAGE} ({message})", code=code)
     if code == "invalid_api_key":
@@ -381,8 +393,8 @@ class DeviceBinding:
         if not response.is_success:
             try:
                 _raise_server_error(response)
-            except DeviceRejected as exc:
-                if exc.code in ("device_not_enrolled", "device_revoked"):
+            except (DeviceRejected, DeviceNotEnrolled) as exc:
+                if exc.code in _UNENROLL_CODES:
                     self._clear_enrolled()
                 raise
         raise_for_status(response)
@@ -499,7 +511,7 @@ class TradingSession:
         if token is None or token.expires_at - self._binding.clock() < _REFRESH_MARGIN_SECONDS:
             try:
                 token = self._binding.login()
-            except DeviceRejected:
+            except (DeviceRejected, DeviceNotEnrolled):
                 self._token = None
                 raise
             self._token = token
@@ -554,7 +566,7 @@ class TradingAuth(httpx.Auth):
             return
         code = _contract_code(response)
         if code is not None:
-            if code in ("device_not_enrolled", "device_revoked"):
+            if code in _UNENROLL_CODES:
                 self._binding._clear_enrolled()
                 self._session.invalidate()
             _raise_server_error(response)

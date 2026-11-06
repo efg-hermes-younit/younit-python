@@ -79,6 +79,10 @@ CHALLENGE_ANSWER = {
 }
 ALREADY_ANSWER = {"status": "already_enrolled", "device_id": DEVICE_ID}
 SECRETS = (conf.FAKE_API_KEY, ACTIVATION, ACCESS_TOKEN, "fake-signature-value", CHALLENGE)
+SERVER_NOT_ENROLLED_MESSAGE = (
+    "The server does not recognise this computer as enrolled. "
+    "Call client.enroll_device() to enroll it again."
+)
 
 
 class FakeSigner:
@@ -340,7 +344,7 @@ LOGIN_ERRORS = [
     (400, "activation_failed", EnrollmentError),
     (403, "device_other_client", DeviceRejected),
     (403, "device_revoked", DeviceRejected),
-    (403, "device_not_enrolled", DeviceRejected),
+    (403, "device_not_enrolled", DeviceNotEnrolled),
     (401, "invalid_api_key", InvalidCredentials),
     (401, "signature_required", TradingAuthError),
     (401, "body_hash_mismatch", TradingAuthError),
@@ -359,6 +363,11 @@ class TestErrorMapping:
     def _check(caught: pytest.ExceptionInfo[Exception], code: str) -> None:
         exc = caught.value
         assert exc.code == code  # type: ignore[attr-defined]
+        if isinstance(exc, DeviceNotEnrolled):
+            assert exc.message == SERVER_NOT_ENROLLED_MESSAGE
+            assert exc.status_code == 403
+            assert "server says no" in exc.response_body
+            return
         assert "server says no" in exc.message  # type: ignore[attr-defined]
         if isinstance(exc, DeviceRejected):
             assert "cannot be used" in exc.message
@@ -466,14 +475,23 @@ class TestTradingSession:
         assert "X-Enrollment-Id" not in sent.headers
         assert signer.sign_calls == [("POST", SIGNED_LOGIN_PATH, b"{}")] * 2
 
-    @pytest.mark.parametrize("code", ["device_revoked", "device_not_enrolled"])
-    def test_rejected_device_loses_its_enrolled_status(
-        self, client: Client, state_dir: Path, respx_mock: respx.MockRouter, code: str
+    @pytest.mark.parametrize(
+        ("code", "error"),
+        [("device_revoked", DeviceRejected), ("device_not_enrolled", DeviceNotEnrolled)],
+    )
+    def test_refused_device_loses_its_enrolled_status(
+        self,
+        client: Client,
+        state_dir: Path,
+        respx_mock: respx.MockRouter,
+        code: str,
+        error: type[Exception],
     ) -> None:
         _seed(state_dir, device_id=DEVICE_ID, status="enrolled", attempts=[])
         respx_mock.post(LOGIN_URL).mock(return_value=_error(403, code))
-        with pytest.raises(DeviceRejected):
+        with pytest.raises(error) as caught:
             client._trading.get_token()
+        assert type(caught.value) is error
         entry = _entry(state_dir)
         assert "status" not in entry
         assert entry["device_id"] == DEVICE_ID
