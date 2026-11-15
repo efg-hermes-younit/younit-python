@@ -24,7 +24,7 @@ Or use environment variables (recommended for production)::
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -51,6 +51,7 @@ from younit.endpoints import market_data as _market_data
 from younit.endpoints import orders as _orders
 from younit.endpoints import trading as _trading
 from younit.enums import (
+    MARKET_NAMES,
     SECURITY_CLASS_NAMES,
     ChartPeriod,
     ExecutionTerm,
@@ -224,13 +225,14 @@ class Client:
         self._auth = IdentityProvider(
             self._settings, self._http, store=token_store, token_url=environment.token_url
         )
-        self._symbols = SymbolCache(self._settings.default_market_id)
+        default_market = self._settings.default_market_id
+        self._symbols = SymbolCache((default_market, *self._settings.symbol_market_ids))
         self._cached_profile_id: int | None = None
         self._profile_id_override: int | None = profile_id
         self.streaming: StreamingClient = StreamingClient(
             settings=self._settings,
             token_getter=self._get_token_and_notify_streaming,
-            symbol_resolver=self._resolve,
+            symbol_resolver=self._resolve_stock_id,
             profile_id_getter=self._get_profile_id,
             streaming_url=environment.streaming_url,
         )
@@ -395,32 +397,61 @@ class Client:
         raise_for_status(response)
         return response
 
-    def _resolve(self, symbol: str) -> int:
-        """Resolve a ticker to its integer stockId.
+    def _resolve(self, symbol: str, market_id: int | None = None) -> tuple[int, int]:
+        """Resolve a ticker to ``(market_id, stock_id)``.
 
         Args:
             symbol: Ticker string (case-insensitive).
+            market_id: Only look in this market. If None, the ticker must be
+                listed in exactly one of the configured markets.
 
         Returns:
-            Integer stockId.
+            ``(market_id, stock_id)``.
 
         Raises:
             InvalidSymbol: If the ticker is not found.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
         """
         if not self._symbols.is_loaded:
             self._load_symbols()
-        return self._symbols.resolve(symbol)
+        return self._symbols.resolve(symbol, market_id)
 
-    def _load_symbols(self) -> None:
-        """Load the symbol cache from the API."""
-        raw = _market_data.list_market_stocks(
-            self._http,
-            self._base_url,
-            self._default_headers,
-            token=self._token(),
-            market_id=self._settings.default_market_id,
-        )
-        self._symbols.load(raw)
+    def _resolve_stock_id(self, symbol: str) -> int:
+        """Resolve a ticker to its stock_id only (streaming items are keyed by stock_id)."""
+        return self._resolve(symbol)[1]
+
+    def _load_symbols(self, market_ids: Sequence[int] | None = None) -> None:
+        """Load the symbol cache from the API.
+
+        Args:
+            market_ids: Markets to (re)load. If None, load the configured
+                markets that were not attempted yet (lazy first use).
+
+        The default market must load (its errors propagate). Any other market
+        that fails is logged once and recorded as failed, and is retried only
+        by :meth:`refresh_symbols`.
+        """
+        if market_ids is None:
+            attempted = self._symbols.loaded_market_ids | set(self._symbols.failed_markets)
+            market_ids = [mid for mid in self._symbols.market_ids if mid not in attempted]
+        for mid in market_ids:
+            try:
+                raw = _market_data.list_market_stocks(
+                    self._http,
+                    self._base_url,
+                    self._default_headers,
+                    token=self._token(),
+                    market_id=mid,
+                )
+            except (APIError, httpx.HTTPError, ValueError) as exc:
+                if mid == self._symbols.primary_market_id:
+                    raise
+                reason = f"{type(exc).__name__}: {exc}"
+                _log.warning("symbol_market_load_failed", market_id=mid, error=reason)
+                self._symbols.mark_failed(mid, reason)
+                continue
+            self._symbols.load(raw, market_id=mid)
 
     def _get_profile_id(self, stock_id: int | None = None, *, strict: bool = False) -> int | None:
         """Return the profileId: override, cache, balance endpoint, then buying power.
@@ -437,11 +468,13 @@ class Client:
         if stock_id is None:
             if not self._symbols.is_loaded:
                 self._load_symbols()
-            # Pick any stock from the symbol cache to look the profile_id up with
-            symbols = self._symbols.all_symbols()
+            # Pick any default-market (EGX) stock to look the profile_id up with,
+            # so balance/buying power are asked about the same market as before.
+            default_market = self._settings.default_market_id
+            symbols = self._symbols.all_symbols(default_market)
             if not symbols:
                 return None
-            stock_id = self._symbols.resolve(symbols[0])
+            _, stock_id = self._symbols.resolve(symbols[0], default_market)
 
         profile_id = self._balance_profile_id(stock_id)
         if profile_id is None:
@@ -488,14 +521,29 @@ class Client:
     def refresh_symbols(self, market_id: int | None = None) -> None:
         """Rebuild the ticker→stockId symbol cache from the API.
 
-        Call this if you suspect the cache is stale (e.g. after a new listing).
+        Call this if you suspect the cache is stale (e.g. after a new listing),
+        or to retry a market that failed to load.
 
         Args:
-            market_id: Market to refresh. Defaults to the configured default.
+            market_id: Market to reload; the other cached markets are kept.
+                If None, reload every configured market (see :meth:`markets`).
         """
-        if market_id is not None:
-            self._symbols = SymbolCache(market_id)
-        self._load_symbols()
+        if market_id is None:
+            self._load_symbols(self._symbols.market_ids)
+        else:
+            self._load_symbols((market_id,))
+
+    def markets(self) -> dict[int, str | None]:
+        """Markets whose tickers are resolved by symbol, with their short names.
+
+        No API call. Configured via ``default_market_id`` and
+        ``symbol_market_ids`` (default EGX and NILEX).
+
+        Returns:
+            ``{market_id: short name}``, e.g. ``{1: "EGX", 18: "NILEX"}``. A
+            market not in :data:`~younit.enums.MARKET_NAMES` maps to None.
+        """
+        return {mid: MARKET_NAMES.get(mid) for mid in self._symbols.market_ids}
 
     # ------------------------------------------------------------------
     # Public: account and portfolio
@@ -596,8 +644,10 @@ class Client:
         """Fetch the client's position for a specific stock.
 
         Args:
-            symbol: EGX ticker symbol (e.g. ``"COMI"``).
-            market_id: Market identifier. Defaults to configured default (1 = EGX).
+            symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
+            market_id: Market to resolve the ticker in and read the portfolio
+                of. If None, the ticker's own market is used (it must be
+                listed in only one market).
 
         Returns:
             :class:`~younit.models.portfolio.Position` if a position exists,
@@ -605,10 +655,12 @@ class Client:
 
         Raises:
             InvalidSymbol: If the ticker is not in the symbol map.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
-        for pos in self.positions(market_id=market_id):
+        resolved_market, stock_id = self._resolve(symbol, market_id)
+        for pos in self.positions(market_id=resolved_market):
             if pos.stock_id == stock_id:
                 return pos
         return None
@@ -704,14 +756,16 @@ class Client:
                 return pos
         return None
 
-    def buying_power(self, symbol: str) -> BuyingPower:
+    def buying_power(self, symbol: str, market_id: int | None = None) -> BuyingPower:
         """Fetch buying power and profile information for a stock.
 
         This is step 1 of the 3-call order placement flow. The ``profile_id``
         in the response is required when placing an order.
 
         Args:
-            symbol: EGX ticker symbol (e.g. ``"COMI"``).
+            symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
+            market_id: Market to resolve the ticker in. If None, the ticker's
+                own market is used (it must be listed in only one market).
 
         Returns:
             :class:`~younit.models.portfolio.BuyingPower` with ``profile_id``
@@ -719,16 +773,18 @@ class Client:
 
         Raises:
             InvalidSymbol: If the ticker is not in the symbol map.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
+        resolved_market, stock_id = self._resolve(symbol, market_id)
         bp = _trading.get_buying_power(
             self._http,
             self._base_url,
             self._default_headers,
             token=self._token(),
             stock_id=stock_id,
-            market_id=self._settings.default_market_id,
+            market_id=resolved_market,
         )
         if bp.profile_id is not None:
             self._cached_profile_id = bp.profile_id
@@ -738,46 +794,56 @@ class Client:
     # Public: market data
     # ------------------------------------------------------------------
 
-    def quote(self, symbol: str) -> Quote:
+    def quote(self, symbol: str, market_id: int | None = None) -> Quote:
         """Get the current price snapshot for a stock.
 
         Fetches live trading parameters including last price, min/max allowed
         order prices, intraday flag, and T+1 settlement flag.
 
         Args:
-            symbol: EGX ticker symbol (e.g. ``"COMI"`` for Commercial Intl Bank).
+            symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
+            market_id: Market to resolve the ticker in. If None, the ticker's
+                own market is used (it must be listed in only one market).
 
         Returns:
-            :class:`~younit.models.market_data.Quote` with price in EGP.
+            :class:`~younit.models.market_data.Quote` with price in EGP,
+            including ``market_id`` and ``market_name`` (``"EGX"``/``"NILEX"``).
 
         Raises:
             InvalidSymbol: If the ticker is not found.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
-        return _market_data.get_stock_trading_info(
+        resolved_market, stock_id = self._resolve(symbol, market_id)
+        quote = _market_data.get_stock_trading_info(
             self._http,
             self._base_url,
             self._default_headers,
             token=self._token(),
-            market_id=self._settings.default_market_id,
+            market_id=resolved_market,
             stock_id=stock_id,
-            symbol=symbol.upper(),
+            symbol=symbol.strip().upper(),
         )
+        if quote.market_id is None:
+            quote.market_id = resolved_market
+        quote.market_name = MARKET_NAMES.get(quote.market_id)
+        return quote
 
-    def stock_info(self, symbol: str) -> Quote:
+    def stock_info(self, symbol: str, market_id: int | None = None) -> Quote:
         """Get detailed trading information for a stock.
 
         Alias for :meth:`quote`. Returns the same data including
         price limits needed for limit order validation.
 
         Args:
-            symbol: EGX ticker symbol.
+            symbol: Ticker symbol.
+            market_id: Market to resolve the ticker in (see :meth:`quote`).
 
         Returns:
             :class:`~younit.models.market_data.Quote`.
         """
-        return self.quote(symbol)
+        return self.quote(symbol, market_id)
 
     def top_gainers(self, market_id: int | None = None, limit: int = 10) -> list[StockInfo]:
         """Get the top gaining stocks for a market.
@@ -865,13 +931,13 @@ class Client:
         for why it can't be inferred from ``security_class_name`` alone).
 
         Args:
-            market_id: Market identifier. Defaults to configured default (1 = EGX).
+            market_id: Market identifier. Defaults to configured default (1 = EGX);
+                pass 18 for NILEX (see :meth:`markets`).
 
         Returns:
-            List of :class:`~younit.models.market_data.StockInfo`.
+            List of :class:`~younit.models.market_data.StockInfo`, each with
+            ``market_name`` set (``"EGX"``/``"NILEX"``, None if unknown).
         """
-        # market_id=None resolves to default_market_id (1 = EGX). The parameter
-        # is kept for future multi-market support, but only EGX is meaningful today.
         mid = market_id if market_id is not None else self._settings.default_market_id
         raw = _market_data.list_market_stocks(
             self._http,
@@ -889,9 +955,13 @@ class Client:
             if "stockName" not in item and "name" in item:
                 item["stockName"] = item["name"]
             if "symbol" not in item:
-                reuter = item.get("reuterCode") or ""
-                item["symbol"] = reuter.split(".")[0] or None
-            result.append(StockInfo.model_validate(item))
+                reuter = (item.get("reuterCode") or "").strip()
+                item["symbol"] = reuter.split(".")[0].strip() or None
+            stock = StockInfo.model_validate(item)
+            if stock.market_id is None:
+                stock.market_id = mid
+            stock.market_name = MARKET_NAMES.get(stock.market_id)
+            result.append(stock)
         self._enrich_security_classes(result)
         same_day_ids = self._fetch_same_day_eligible_stock_ids(mid)
         for stock in result:
@@ -1029,7 +1099,7 @@ class Client:
             InvalidSymbol: If the ticker is not found.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
+        _, stock_id = self._resolve(symbol)
         period_str = period.value if isinstance(period, ChartPeriod) else str(period)
         return _market_data.get_historical_prices(
             self._http,
@@ -1045,17 +1115,29 @@ class Client:
     def search_stocks(self, query: str) -> list[StockInfo]:
         """Search for stocks by ticker substring (local search over cache).
 
-        Searches the in-memory symbol cache — no API call. Fast and offline.
+        Searches the in-memory symbol cache of every configured market (see
+        :meth:`markets`) — no API call once the cache is loaded.
 
         Args:
             query: Search string matched against ticker symbols (case-insensitive).
 
         Returns:
-            List of :class:`~younit.models.market_data.StockInfo` matching the query.
+            List of :class:`~younit.models.market_data.StockInfo` matching the
+            query, with ``stock_id``, ``symbol``, ``market_id`` and ``market_name``.
         """
-        matches = self._symbols.search(query)
-        # Return lightweight StockInfo objects with just symbol and stock_id
-        return [StockInfo.model_validate({"stockId": sid, "symbol": sym}) for sym, sid in matches]
+        if not self._symbols.is_loaded:
+            self._load_symbols()
+        return [
+            StockInfo.model_validate(
+                {
+                    "stockId": sid,
+                    "symbol": sym,
+                    "marketId": mid,
+                    "market_name": MARKET_NAMES.get(mid),
+                }
+            )
+            for mid, sym, sid in self._symbols.search(query)
+        ]
 
     def market_status(self, market_id: int | None = None, timeout: float = 8.0) -> str:
         """Check whether the market is currently open or closed.
@@ -1577,7 +1659,7 @@ class Client:
         if expire == "gtd" and expire_date is None and limit is not None:
             raise InvalidOrder("expire_date is required when expire='gtd'")
 
-        stock_id = self._resolve(symbol)
+        market_id, stock_id = self._resolve(symbol)
 
         # Step 1: profileId (override, cache, balance endpoint, then buying power).
         # Only the profileId is needed here, not the buying power amount.
@@ -1591,14 +1673,15 @@ class Client:
                 "The stock may not be available for trading on this profile."
             )
 
-        # Step 2 (limit orders only): Validate price against allowed range
+        # Step 2 (limit orders only): Validate price against allowed range,
+        # using the ticker's own market (e.g. 18 for NILEX).
         if limit is not None:
             q = _market_data.get_stock_trading_info(
                 self._http,
                 self._base_url,
                 self._default_headers,
                 token=self._token(),
-                market_id=self._settings.default_market_id,
+                market_id=market_id,
                 stock_id=stock_id,
             )
             if q.min_price > 0 and limit < q.min_price:

@@ -27,11 +27,12 @@ Defined in [market_data.py](../src/younit/models/market_data.py) as a Pydantic `
 | `max_price` | `float` | `maxPrice` | Maximum allowed order price in EGP (upper price limit). |
 | `is_intraday` | `bool` | `isIntraday` | True if this stock supports intraday (T+0) trading. |
 | `is_tplus1` | `bool` | `isTPlus1` | True if this stock settles on T+1. |
-| `market_id` | `int \| None` | `marketId` | Market identifier (1 = EGX). |
+| `market_id` | `int \| None` | `marketId` | Market identifier (1 = EGX, 18 = NILEX). |
+| `market_name` | `str \| None` | *(none)* | Short market name from `younit.enums.MARKET_NAMES` (`"EGX"`, `"NILEX"`); None for an unlisted market. |
 
 ## StockInfo
 
-Detailed stock metadata as returned by market listings. Returned by `client.list_stocks()`, `client.top_gainers()`, `client.top_losers()`, `client.trending_stocks()`, and `client.search_stocks()` (the latter only populates `stock_id`/`symbol`, all other fields default).
+Detailed stock metadata as returned by market listings. Returned by `client.list_stocks()`, `client.top_gainers()`, `client.top_losers()`, `client.trending_stocks()`, and `client.search_stocks()` (the latter searches every configured market and only populates `stock_id`/`symbol`/`market_id`/`market_name`, all other fields default).
 
 Defined in [market_data.py](../src/younit/models/market_data.py) as a Pydantic `BaseModel`.
 
@@ -42,7 +43,8 @@ Defined in [market_data.py](../src/younit/models/market_data.py) as a Pydantic `
 | `name` | `str \| None` | `stockName` | Company full name. |
 | `short_name` | `str \| None` | `shortName` | *needs a description* |
 | `reuters_code` | `str \| None` | `reuterCode` | *needs a description* |
-| `market_id` | `int \| None` | `marketId` | Market identifier (1 = EGX). |
+| `market_id` | `int \| None` | `marketId` | Market identifier (1 = EGX, 18 = NILEX). |
+| `market_name` | `str \| None` | *(none)* | Short market name from `younit.enums.MARKET_NAMES` (`"EGX"`, `"NILEX"`); set by `list_stocks()` and `search_stocks()`, None for an unlisted market. |
 | `currency` | `str \| None` | `currencyShortName` | *needs a description* |
 | `is_auction` | `bool` | `isAuctionStock` | *needs a description* |
 | `last` | `float` | `price` | Last traded price in EGP. |

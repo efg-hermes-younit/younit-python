@@ -24,7 +24,9 @@ class Quote(BaseModel):
         max_price: Maximum allowed order price in EGP (upper price limit).
         is_intraday: True if this stock supports intraday (T+0) trading.
         is_tplus1: True if this stock settles on T+1.
-        market_id: Market identifier (1 = EGX).
+        market_id: Market identifier (1 = EGX, 18 = NILEX).
+        market_name: Short market name from :data:`~younit.enums.MARKET_NAMES`
+            (``"EGX"``, ``"NILEX"``), or None for a market not in that table.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -38,6 +40,7 @@ class Quote(BaseModel):
     is_intraday: bool = Field(default=False, alias="isIntraday")
     is_tplus1: bool = Field(default=False, alias="isTPlus1")
     market_id: int | None = Field(default=None, alias="marketId")
+    market_name: str | None = Field(default=None)
 
 
 class StockInfo(BaseModel):
@@ -49,7 +52,10 @@ class StockInfo(BaseModel):
         stock_id: Internal stock identifier.
         symbol: EGX ticker symbol (e.g. ``"COMI"``).
         name: Company full name.
-        market_id: Market identifier (1 = EGX).
+        market_id: Market identifier (1 = EGX, 18 = NILEX).
+        market_name: Short market name from :data:`~younit.enums.MARKET_NAMES`
+            (``"EGX"``, ``"NILEX"``), or None for a market not in that table.
+            Filled by :meth:`Client.list_stocks` and :meth:`Client.search_stocks`.
         last: Last traded price in EGP.
         is_intraday: True if this stock supports intraday trading.
         is_tplus1: True if this stock settles T+1.
@@ -88,6 +94,7 @@ class StockInfo(BaseModel):
     short_name: str | None = Field(default=None, alias="shortName")
     reuters_code: str | None = Field(default=None, alias="reuterCode")
     market_id: int | None = Field(default=None, alias="marketId")
+    market_name: str | None = Field(default=None)
     currency: str | None = Field(default=None, alias="currencyShortName")
     is_auction: bool = Field(default=False, alias="isAuctionStock")
     last: float = Field(default=0.0, alias="price")

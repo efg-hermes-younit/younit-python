@@ -118,14 +118,22 @@ class Settings(BaseSettings):
 
     # --- Market defaults ---
 
-    # 1 = EGX (Egypt Stock Exchange), the only market currently supported.
-    # market_id parameters exist on SDK methods for future multi-market support.
+    # 1 = EGX (Egypt Stock Exchange). Methods that take market_id default to it.
     default_market_id: int = Field(
         default=1,
         description=(
             "Default market identifier. 1 = EGX (Egypt Stock Exchange). Set EFG_DEFAULT_MARKET_ID."
         ),
         gt=0,
+    )
+    # Markets whose tickers are resolved by symbol (quote("HBCO"), buy("COMI"), ...).
+    # default_market_id is always loaded first, even if not listed here.
+    symbol_market_ids: tuple[int, ...] = Field(
+        default=(1, 18),
+        description=(
+            "Markets loaded into the symbol cache. 1 = EGX, 18 = NILEX. "
+            "Set EFG_SYMBOL_MARKET_IDS as a JSON list, e.g. [1, 18]."
+        ),
     )
 
     # --- Streaming ---
@@ -157,6 +165,14 @@ class Settings(BaseSettings):
         if v not in ("en", "ar"):
             raise ValueError(f"accept_language must be 'en' or 'ar', got {v!r}")
         return v
+
+    @field_validator("symbol_market_ids")
+    @classmethod
+    def validate_symbol_market_ids(cls, v: tuple[int, ...]) -> tuple[int, ...]:
+        """Require at least one positive market id; drop duplicates, keep order."""
+        if not v or any(mid <= 0 for mid in v):
+            raise ValueError("symbol_market_ids must be a non-empty list of positive integers")
+        return tuple(dict.fromkeys(v))
 
     @property
     def server_select_header(self) -> str:

@@ -20,7 +20,15 @@ from younit._device import TradingToken
 from younit.auth import _TokenRecord
 from younit.client import Client
 from younit.enums import OperationType, OrderExpireTerm
-from younit.exceptions import APIError, AuthError, InvalidOrder, OrderRejected, Unauthorized
+from younit.exceptions import (
+    AmbiguousSymbol,
+    APIError,
+    AuthError,
+    InvalidOrder,
+    InvalidSymbol,
+    OrderRejected,
+    Unauthorized,
+)
 from younit.models.market_data import StockInfo
 from younit.models.orders import Order
 from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate
@@ -228,12 +236,15 @@ RAW_PORTFOLIO_SECURITIES_RESPONSE = {
 }
 
 
-def _make_client(respx_mock, raw_stocks=RAW_STOCKS) -> Client:
+def _make_client(respx_mock, raw_stocks=RAW_STOCKS, nilex_stocks=()) -> Client:
     respx_mock.post(conf.TOKEN_URL).mock(
         return_value=httpx.Response(200, json=conf.CLIENT_TOKEN_RESPONSE)
     )
     respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/1", name="market_stocks").mock(
         return_value=httpx.Response(200, json=raw_stocks)
+    )
+    respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/18", name="nilex_stocks").mock(
+        return_value=httpx.Response(200, json=list(nilex_stocks))
     )
     # No balance answer: profile_id falls back to the buying power these tests mock.
     respx_mock.get(
@@ -2008,3 +2019,221 @@ class TestGetTopMovers:
         assert {m.symbol for m in movers} == {"SYM0", "SYM1", "SYM3", "SYM4", "SYM5"}
         # Every stock, including the laggard, still gets unsubscribed.
         assert len(client.streaming.unsubscribed_subs) == 6
+
+
+# GET /api/stocks/market/18 rows, trimmed (captured live 2026-11-15; the real
+# feed carries reuterCode only, sometimes with trailing spaces).
+RAW_NILEX_STOCKS = [
+    {"id": 1098820, "reuterCode": "HBCO.CA", "name": "Hepco", "marketId": 18},
+    {"id": 104787, "reuterCode": "INEG.CA ", "name": "Integrated Eng.", "marketId": 18},
+]
+
+
+def _make_nilex_client(respx_mock) -> Client:
+    return _make_client(respx_mock, nilex_stocks=RAW_NILEX_STOCKS)
+
+
+class TestNilexMarket:
+    def test_symbols_resolve_to_their_own_market(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        try:
+            assert client._resolve("HBCO") == (18, 1098820)
+            assert client._resolve("ineg") == (18, 104787)
+            assert client._resolve("COMI") == (1, 101)
+        finally:
+            client.close()
+
+    def test_quote_uses_resolved_market_and_sets_market_name(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        nilex_route = respx_mock.get(
+            f"{FAKE_BASE_URL}/api/stocks/stock-trading-info/18/1098820"
+        ).respond(200, json={"data": {"securityID": 1098820, "marketID": 18, "price": 9.83}})
+        egx_route = respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/stock-trading-info/1/101").respond(
+            200, json={"data": {"securityID": 101, "marketID": 1, "price": 65.5}}
+        )
+        try:
+            hbco = client.quote("HBCO")
+            comi = client.stock_info("COMI")
+        finally:
+            client.close()
+        assert nilex_route.call_count == 1
+        assert egx_route.call_count == 1
+        assert (hbco.market_id, hbco.market_name, hbco.symbol) == (18, "NILEX", "HBCO")
+        assert (comi.market_id, comi.market_name) == (1, "EGX")
+
+    def test_ambiguous_symbol_asks_for_market_id(self, respx_mock):
+        client = _make_client(
+            respx_mock, nilex_stocks=[{"id": 5555, "reuterCode": "COMI.CA", "marketId": 18}]
+        )
+        try:
+            with pytest.raises(AmbiguousSymbol, match="market_id"):
+                client.quote("COMI")
+            assert client._resolve("COMI", market_id=18) == (18, 5555)
+        finally:
+            client.close()
+
+    def test_unknown_symbol_lists_markets_searched(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        try:
+            with pytest.raises(InvalidSymbol, match=r"markets 1 \(EGX\), 18 \(NILEX\)"):
+                client.quote("NOPE")
+        finally:
+            client.close()
+
+    def test_lazy_load_fetches_every_configured_market_once(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        assert not client._symbols.is_loaded
+        try:
+            client._resolve("HBCO")
+            client._resolve("COMI")
+        finally:
+            client.close()
+        assert respx_mock["market_stocks"].call_count == 1
+        assert respx_mock["nilex_stocks"].call_count == 1
+
+    def test_profile_id_lookup_uses_a_default_market_symbol(self, respx_mock):
+        # "AAAA" (NILEX) sorts before "COMI" (EGX): picking from every market
+        # would ask buying power about a NILEX stock with marketId=1.
+        client = _make_client(
+            respx_mock,
+            nilex_stocks=[*RAW_NILEX_STOCKS, {"id": 7, "reuterCode": "AAAA.CA", "marketId": 18}],
+        )
+        bp_route = respx_mock.get(
+            f"{FAKE_BASE_URL}/api/v1/trading/buying-power/normal/101"
+        ).respond(200, json={"data": {"profileID": 4242, "rawValue": 1000.0}, "messages": []})
+        try:
+            assert client.profile_id == 4242
+        finally:
+            client.close()
+        assert bp_route.calls.last.request.url.params["marketId"] == "1"
+
+    def test_refresh_one_market_keeps_the_others(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        try:
+            client._resolve("HBCO")
+            respx_mock["market_stocks"].mock(
+                return_value=httpx.Response(200, json=[{"id": 202, "reuterCode": "NEWX.CA"}])
+            )
+            client.refresh_symbols(market_id=1)
+            assert client._resolve("NEWX") == (1, 202)
+            assert client._resolve("HBCO") == (18, 1098820)
+            assert respx_mock["nilex_stocks"].call_count == 1
+            client.refresh_symbols()
+            assert respx_mock["nilex_stocks"].call_count == 2
+        finally:
+            client.close()
+
+    def test_failed_nilex_load_is_reported_and_only_retried_by_refresh(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        respx_mock["nilex_stocks"].mock(return_value=httpx.Response(500, json={}))
+        try:
+            assert client._resolve("COMI") == (1, 101)
+            calls_after_first_load = respx_mock["nilex_stocks"].call_count
+            with pytest.raises(InvalidSymbol, match=r"18 \(NILEX\) failed to load") as exc_info:
+                client._resolve("HBCO")
+            assert "refresh_symbols()" in str(exc_info.value)
+            assert respx_mock["nilex_stocks"].call_count == calls_after_first_load
+
+            respx_mock["nilex_stocks"].mock(return_value=httpx.Response(200, json=RAW_NILEX_STOCKS))
+            client.refresh_symbols()
+            assert client._resolve("HBCO") == (18, 1098820)
+        finally:
+            client.close()
+
+    def test_default_market_failure_still_raises(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        respx_mock["market_stocks"].mock(return_value=httpx.Response(500, json={}))
+        try:
+            with pytest.raises(APIError):
+                client._resolve("HBCO")
+        finally:
+            client.close()
+
+    def test_buying_power_sends_resolved_market(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        route = respx_mock.get(
+            f"{FAKE_BASE_URL}/api/v1/trading/buying-power/normal/1098820"
+        ).respond(200, json={"data": {"profileID": 4242, "rawValue": 1000.0}, "messages": []})
+        try:
+            client.buying_power("HBCO")
+        finally:
+            client.close()
+        assert route.calls.last.request.url.params["marketId"] == "18"
+
+    def test_limit_order_price_check_uses_resolved_market(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        client._cached_profile_id = 4242
+        info_route = respx_mock.get(
+            f"{FAKE_BASE_URL}/api/stocks/stock-trading-info/18/1098820"
+        ).respond(200, json={"data": {"minPrice": 8.8, "maxPrice": 10.8}})
+        order_route = respx_mock.post(f"{FAKE_BASE_URL}/api/v1/orders/normal").respond(
+            200, json={"messages": [""], "status": 1, "data": {"result": True, "orderId": 1}}
+        )
+        try:
+            client.buy(symbol="HBCO", qty=1, limit=9.5, confirm=False)
+        finally:
+            client.close()
+        assert info_route.call_count == 1
+        body = json.loads(order_route.calls.last.request.content)
+        assert body["stockID"] == 1098820
+        assert not [key for key in body if key.lower() == "marketid"]
+
+    def test_position_reads_the_portfolio_of_the_symbols_market(self, respx_mock):
+        client = _make_client(
+            respx_mock,
+            raw_stocks=[{"id": 536, "reuterCode": "COMI.CA", "marketId": 1}],
+            nilex_stocks=RAW_NILEX_STOCKS,
+        )
+        hbco_row = {
+            **RAW_POSITIONS_RESPONSE["data"]["stocks"][0],
+            "securityID": 1098820,
+            "ReuterID": "HBCO.CA",
+            "shortNameE": "Hepco",
+            "quantity": 10,
+        }
+        nilex_portfolio = {"messages": None, "data": {"currency": "EGP", "stocks": [hbco_row]}}
+
+        def by_market(request: httpx.Request) -> httpx.Response:
+            market = request.url.params["MarketId"]
+            return httpx.Response(
+                200, json=nilex_portfolio if market == "18" else RAW_POSITIONS_RESPONSE
+            )
+
+        route = respx_mock.get(f"{FAKE_BASE_URL}/api/portfolio/GetStocksPortfolio").mock(
+            side_effect=by_market
+        )
+        try:
+            hbco = client.position("HBCO")
+            assert route.calls.last.request.url.params["MarketId"] == "18"
+            comi = client.position("COMI")
+            assert route.calls.last.request.url.params["MarketId"] == "1"
+        finally:
+            client.close()
+        assert hbco is not None
+        assert (hbco.stock_id, hbco.quantity) == (1098820, 10)
+        assert comi is not None
+        assert comi.stock_id == 536
+
+    def test_search_stocks_covers_all_markets(self, respx_mock):
+        client = _make_nilex_client(respx_mock)
+        try:
+            found = {(s.symbol, s.market_id, s.market_name) for s in client.search_stocks("")}
+        finally:
+            client.close()
+        assert found == {("COMI", 1, "EGX"), ("HBCO", 18, "NILEX"), ("INEG", 18, "NILEX")}
+
+    def test_markets_and_unknown_market_name(self, respx_mock, monkeypatch):
+        monkeypatch.setenv("EFG_SYMBOL_MARKET_IDS", "[1, 18, 99]")
+        client = _make_nilex_client(respx_mock)
+        respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/99").respond(
+            200, json=[{"id": 9, "reuterCode": "ZZZZ.XX", "marketId": 99}]
+        )
+        respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/stock-trading-info/99/9").respond(
+            200, json={"data": {"securityID": 9, "marketID": 99}}
+        )
+        try:
+            assert client.markets() == {1: "EGX", 18: "NILEX", 99: None}
+            quote = client.quote("ZZZZ")
+        finally:
+            client.close()
+        assert (quote.market_id, quote.market_name) == (99, None)

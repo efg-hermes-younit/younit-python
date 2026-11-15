@@ -90,6 +90,7 @@ def make_client(signer: SigningFake, respx_mock: respx.MockRouter) -> Any:
     clients: list[Client] = []
     respx_mock.post(ENV.token_url).respond(200, json=conf.CLIENT_TOKEN_RESPONSE)
     respx_mock.get(f"{API}/api/stocks/market/1").respond(200, json=STOCKS)
+    respx_mock.get(f"{API}/api/stocks/market/18").respond(200, json=[])
 
     def _make(policy: SigningPolicy = SigningPolicy.ORDERS_ONLY) -> Client:
         c = Client(

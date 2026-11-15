@@ -112,6 +112,7 @@ def login_route(respx_mock: respx.MockRouter) -> respx.Route:
 def make_client(signer: SigningFake, respx_mock: respx.MockRouter, token_route: respx.Route) -> Any:
     clients: list[Client] = []
     respx_mock.get(f"{API}/api/stocks/market/1").respond(200, json=STOCKS)
+    respx_mock.get(f"{API}/api/stocks/market/18").respond(200, json=[])
 
     def _make(
         profile_id: int | None = None, policy: SigningPolicy = SigningPolicy.ORDERS_ONLY

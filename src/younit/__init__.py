@@ -4,6 +4,9 @@ from younit._version import __version__ as __version__
 from younit.client import Client as Client
 from younit.enums import ChartPeriod as ChartPeriod
 from younit.exceptions import (
+    AmbiguousSymbol as AmbiguousSymbol,
+)
+from younit.exceptions import (
     APIError as APIError,
 )
 from younit.exceptions import (

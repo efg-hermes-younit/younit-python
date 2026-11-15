@@ -33,6 +33,7 @@ def _make_client(respx_mock) -> Client:
     respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/1").mock(
         return_value=httpx.Response(200, json=RAW_STOCKS)
     )
+    respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/18").respond(200, json=[])
     return Client(
         trading_id=conf.FAKE_TRADING_ID,
         api_key=conf.FAKE_API_KEY,
