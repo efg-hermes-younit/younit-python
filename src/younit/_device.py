@@ -3,16 +3,24 @@
 Contract v0.1.0. Phase 1: only the six order endpoints are signed by default.
 Server answers are read in the contract style and in EFG's response style
 ({"data": {...}, "messages": [...]}, camelCase fields).
-TOKEN_MODE and ACTIVATION select EFG's gateway design (the default) or contract 0.1.0.
+TOKEN_MODE selects EFG's gateway design (the default) or contract 0.1.0.
+
+Activation ("single" mode): enroll runs the signer's ``activate`` and stores the
+activation secret in device.json with status "pending_activation". The next signed
+order request carries it, unchanged, in X-Activation; its answer either activates the
+device (status "enrolled", secret deleted), keeps it pending, or ends the enrollment.
 """
 
 from __future__ import annotations
 
+import copy
 import enum
 import json
 import os
 import re
+import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
@@ -54,15 +62,11 @@ BALANCE_PATH_PREFIX = "/core-services/embedded-trading/balance/"
 # Code-only switches; never read from the environment or Settings.
 # TOKEN_MODE "single" (EFG gateway, verified on staging 2026-11-06): signed requests carry
 # the normal token from READ_ONLY_LOGIN_PATH; there is no signed login and no trading token.
-# TOKEN_MODE "trading" (contract 0.1.0): signed requests carry a token from SIGNED_LOGIN_PATH.
+# The activation secret goes on the first signed order request (X-Activation).
+# TOKEN_MODE "trading" (contract 0.1.0): signed requests carry a token from SIGNED_LOGIN_PATH;
+# the activation secret goes on the signed login.
 TOKEN_MODE = "single"  # noqa: S105 - a mode name, not a secret
-# ACTIVATION "off" (EFG): enroll registers and posts the key only; the server marks the device
-# enrolled on its first verified signed request. "first_signed_request": the activation secret
-# is sent once, on the first signed request. "login" (contract 0.1.0): sent on the signed login.
-ACTIVATION = "off"
-_SUPPORTED_MODES = frozenset(
-    {("single", "off"), ("single", "first_signed_request"), ("trading", "login")}
-)
+_ACTIVATION_MODES = {"single": "first_signed_request", "trading": "login"}
 
 
 class SigningPolicy(enum.Enum):
@@ -94,8 +98,16 @@ _ENROLLING_NOW_MESSAGE = (
     "This computer is not enrolled for trading. Enrolling now; "
     "Windows will ask for administrator permission once."
 )
-# ACTIVATION "off" runs no activate, so there is no administrator prompt.
-_ENROLLING_NOW_NO_PROMPT_MESSAGE = "This computer is not enrolled for trading. Enrolling now."
+_ACTIVATION_FAILED_MESSAGE = "Activation failed. Please enroll this computer again."
+_SAVE_DEFERRED_MESSAGE = (
+    "Could not save device state (file in use). It will be saved on the next request."
+)
+_PENDING = "pending_activation"
+_ACTIVE = "enrolled"
+_ACTIVATION_FAILED_CODES = ("activation_failed", "enrollment_expired")
+_ACTIVATION_CODES = (*_ACTIVATION_FAILED_CODES, "device_revoked", "device_not_enrolled")
+# Standard base64 with padding; never base64url.
+_SECRET_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 
 def is_order_route(method: str, path: str) -> bool:
@@ -116,6 +128,26 @@ _MAX_ATTEMPTS_PER_HOUR = 3
 _RATE_WINDOW = timedelta(hours=1)
 _REFRESH_MARGIN_SECONDS = 30.0
 _STATE_FILE = "device.json"
+# Windows refuses to replace a file another process (antivirus, indexer) has open.
+_RETRY_REPLACE = sys.platform == "win32"
+_REPLACE_ATTEMPTS = 10
+_os_replace = os.replace
+_sleep = time.sleep
+
+
+def _replace(source: str, target: Path) -> None:
+    """os.replace, retried for about 0.7 s on a Windows sharing violation."""
+    attempts = _REPLACE_ATTEMPTS if _RETRY_REPLACE else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            _os_replace(source, target)
+        except PermissionError:
+            if attempt == attempts:
+                raise
+            _sleep(min(0.02 * attempt, 0.1))
+        else:
+            return
+
 
 _NOT_ENROLLED_MESSAGE = (
     "This computer is not enrolled for trading. Call client.enroll_device() to enroll it."
@@ -227,6 +259,51 @@ def _contract_code(response: httpx.Response) -> str | None:
     return _server_error(response)[0]
 
 
+def _find_code(response: httpx.Response, codes: tuple[str, ...]) -> str | None:
+    """Find one of ``codes`` in an error answer, case-insensitively.
+
+    Looked up in order: "error" at the top level or inside "data" (exact), any
+    "messages" string containing the code, then the raw response text.
+    """
+    payload = _json_object(response)
+    if payload is not None:
+        for source in (payload, _unwrap(payload)):
+            error = source.get("error")
+            if isinstance(error, str) and error.strip().lower() in codes:
+                return error.strip().lower()
+        messages = payload.get("messages")
+        texts = (
+            [m.lower() for m in messages if isinstance(m, str)]
+            if isinstance(messages, list)
+            else []
+        )
+        for code in codes:
+            if any(code in text for text in texts):
+                return code
+    try:
+        raw = response.text.lower()
+    except (UnicodeDecodeError, httpx.ResponseNotRead):
+        return None
+    return next((code for code in codes if code in raw), None)
+
+
+def _is_gateway_block(response: httpx.Response) -> bool:
+    """The gateway's HTML block page (see younit.http); the backend never saw the request."""
+    return "text/html" in response.headers.get("content-type", "").lower()
+
+
+def _activation_secret(raw: object) -> str:
+    """Remove one trailing newline and check for standard base64; never re-encode."""
+    if isinstance(raw, str):
+        if raw.endswith("\r\n"):
+            raw = raw[:-2]
+        elif raw.endswith("\n"):
+            raw = raw[:-1]
+        if _SECRET_RE.fullmatch(raw) and len(raw) % 4 == 0:
+            return raw
+    raise SignerError("The signer returned an invalid activation secret.", code="bad_output")
+
+
 def _raise_server_error(response: httpx.Response) -> None:
     """Raise the exception for a contract error answer; fall back to the HTTP mapping."""
     code, message = _server_error(response)
@@ -327,20 +404,36 @@ class DeviceBinding:
         self._signer = signer
         self._now = now if now is not None else _utcnow
         self._clock = clock if clock is not None else time.monotonic
-        if (TOKEN_MODE, ACTIVATION) not in _SUPPORTED_MODES:
-            raise ConfigError(
-                f"Unsupported device binding mode: TOKEN_MODE={TOKEN_MODE!r}, "
-                f"ACTIVATION={ACTIVATION!r}."
-            )
+        if TOKEN_MODE not in _ACTIVATION_MODES:
+            raise ConfigError(f"Unsupported device binding mode: TOKEN_MODE={TOKEN_MODE!r}.")
         self.token_mode = TOKEN_MODE
-        self.activation_mode = ACTIVATION
-        # (enrollment_id, activation secret) for the first signed request; memory only.
-        self._pending_activation: tuple[str, str] | None = None
+        self.activation_mode = _ACTIVATION_MODES[TOKEN_MODE]
+        # Held by the one order request that carries X-Activation, until its answer is handled.
+        self.activation_lock = threading.Lock()
+        # State whose save after a server answer failed; it wins over device.json.
+        self._unsaved: dict[str, Any] | None = None
+        self._state_lock = threading.RLock()
 
-    def take_activation(self) -> tuple[str, str] | None:
-        """Return the enrollment headers once, for the first signed request."""
-        pending, self._pending_activation = self._pending_activation, None
-        return pending
+    def pending_activation(self) -> str | None:
+        """The stored activation secret while the device is pending activation."""
+        entry = self._entry()
+        secret = entry.get("activation_secret")
+        if entry.get("status") == _PENDING and isinstance(secret, str) and secret:
+            return secret
+        return None
+
+    def activation_accepted(self, secret: str) -> None:
+        """Mark the device active and delete the secret it was activated with."""
+        if self.pending_activation() == secret:
+            self._update_entry(status=_ACTIVE, activation_secret=None, after_response=True)
+            _log.info("device_activated")
+
+    def activation_refused(self, secret: str) -> bool:
+        """End the pending enrollment; False if the state no longer holds ``secret``."""
+        if self.pending_activation() != secret:
+            return False
+        self._update_entry(status=None, activation_secret=None, after_response=True)
+        return True
 
     # ------------------------------------------------------------------
     # Local state (device.json)
@@ -351,6 +444,9 @@ class DeviceBinding:
         return _state.state_dir() / _STATE_FILE
 
     def _load_all(self) -> dict[str, Any]:
+        if self._unsaved is not None:
+            # A save after a server answer failed: this process's state wins over the file.
+            return copy.deepcopy(self._unsaved)
         path = self._state_path()
         if not path.is_file():
             return {}
@@ -361,49 +457,86 @@ class DeviceBinding:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _save_all(self, data: dict[str, Any]) -> None:
+    def _write_all(self, data: dict[str, Any]) -> None:
         path = self._state_path()
+        # mkstemp creates the file owner-only (0600) on POSIX and os.replace keeps the mode;
+        # on Windows it inherits the per-user %LOCALAPPDATA% ACL.
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".device-", suffix=".json")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, indent=2, sort_keys=True)
-            os.replace(tmp, path)
+            _replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+        self._unsaved = None
+
+    def _save_all(self, data: dict[str, Any], *, after_response: bool = False) -> None:
+        """Write device.json; after a server answer, a failed write never raises.
+
+        The server already accepted or refused that request, so raising would make the
+        caller think it failed. The state is kept in memory and written on the next request.
+        """
+        if not after_response:
+            self._write_all(data)
+            return
+        try:
+            self._write_all(data)
+        except OSError:
+            self._unsaved = copy.deepcopy(data)
+            _log.warning(_SAVE_DEFERRED_MESSAGE)
+
+    def flush_unsaved(self) -> None:
+        """Retry writing state kept in memory after a failed save (no-op otherwise)."""
+        if self._unsaved is None:
+            return
+        with self._state_lock:
+            if self._unsaved is None:
+                return
+            try:
+                self._write_all(self._unsaved)
+            except OSError:
+                return
 
     def _entry(self) -> dict[str, Any]:
         entry = self._load_all().get(self._settings.trading_id)
         return dict(entry) if isinstance(entry, dict) else {}
 
-    def _update_entry(self, **changes: Any) -> None:  # noqa: ANN401
-        data = self._load_all()
-        entry = data.get(self._settings.trading_id)
-        entry = dict(entry) if isinstance(entry, dict) else {}
-        for key, value in changes.items():
-            if value is None:
-                entry.pop(key, None)
-            else:
-                entry[key] = value
-        data[self._settings.trading_id] = entry
-        self._save_all(data)
+    def _update_entry(self, *, after_response: bool = False, **changes: Any) -> None:  # noqa: ANN401
+        with self._state_lock:
+            data = self._load_all()
+            entry = data.get(self._settings.trading_id)
+            entry = dict(entry) if isinstance(entry, dict) else {}
+            for key, value in changes.items():
+                if value is None:
+                    entry.pop(key, None)
+                else:
+                    entry[key] = value
+            data[self._settings.trading_id] = entry
+            self._save_all(data, after_response=after_response)
 
     def is_enrolled(self) -> bool:
-        return self._entry().get("status") == "enrolled"
+        """True when enrolled, including while activation is pending."""
+        return self._entry().get("status") in (_ACTIVE, _PENDING)
+
+    def is_active(self) -> bool:
+        return self._entry().get("status") == _ACTIVE
 
     def clock(self) -> float:
         return self._clock()
 
     def local_status(self) -> dict[str, Any]:
-        """The device.json entry for this trading ID (no server call)."""
+        """The device.json entry for this trading ID (no server call), without the secret."""
         entry = self._entry()
+        entry.pop("activation_secret", None)
         entry.setdefault("status", "not_enrolled")
         entry.setdefault("attempts", [])
         return entry
 
     def _clear_enrolled(self) -> None:
-        if self._entry().get("status") == "enrolled":
-            self._update_entry(status=None)
+        """Called after a server refusal, so a failed save never raises."""
+        if self.is_enrolled():
+            self._update_entry(status=None, activation_secret=None, after_response=True)
 
     # ------------------------------------------------------------------
     # Rate limit
@@ -554,6 +687,8 @@ class DeviceBinding:
     def enroll(self) -> tuple[dict[str, Any], TradingToken | None]:
         """Enroll this computer; returns ({device_id, status}, trading token or None).
 
+        TOKEN_MODE "single": a challenge answer runs ``activate`` and leaves the device
+        "pending_activation" with the secret stored for the next signed order request.
         TOKEN_MODE "trading" logs in and returns the trading token; "single" returns None.
         """
         signer = self._signer()
@@ -571,29 +706,35 @@ class DeviceBinding:
             if answer["status"] == "already_enrolled":
                 # Contract rule 7: an already_enrolled answer does not count as an attempt.
                 self._forget_attempt(stamp)
-                self._update_entry(device_id=device_id, status="enrolled")
+                self._update_entry(device_id=device_id, status=_ACTIVE, activation_secret=None)
                 token = self.login() if self.token_mode == "trading" else None  # noqa: S105
                 _log.info("device_already_enrolled")
                 return {"device_id": device_id, "status": "enrolled"}, token
 
-            token = None
             if self.activation_mode == "first_signed_request":
-                activation = signer.activate(answer["challenge"])
-                self._pending_activation = (answer["enrollment_id"], activation)
-            elif self.activation_mode == "login":
-                activation = signer.activate(answer["challenge"])
-                try:
-                    token = self.login(enrollment_id=answer["enrollment_id"], activation=activation)
-                except EnrollmentExpired:
-                    if attempt == 0 and self._retry_after() is None:
-                        _log.warning(
-                            "device_enrollment_expired_restarting",
-                            reason="the administrator prompt took more than 5 minutes",
-                        )
-                        continue
-                    raise
+                secret = _activation_secret(signer.activate(answer["challenge"]))
+                self._update_entry(
+                    device_id=device_id,
+                    status=_PENDING,
+                    enrolled_at=self._now().isoformat(),
+                    activation_secret=secret,
+                )
+                _log.info("device_activation_pending")
+                return {"device_id": device_id, "status": _PENDING}, None
+
+            activation = signer.activate(answer["challenge"])
+            try:
+                token = self.login(enrollment_id=answer["enrollment_id"], activation=activation)
+            except EnrollmentExpired:
+                if attempt == 0 and self._retry_after() is None:
+                    _log.warning(
+                        "device_enrollment_expired_restarting",
+                        reason="the administrator prompt took more than 5 minutes",
+                    )
+                    continue
+                raise
             self._update_entry(
-                device_id=device_id, status="enrolled", enrolled_at=self._now().isoformat()
+                device_id=device_id, status=_ACTIVE, enrolled_at=self._now().isoformat()
             )
             _log.info("device_enrolled")
             return {"device_id": device_id, "status": "enrolled"}, token
@@ -671,16 +812,43 @@ class TradingAuth(httpx.Auth):
     def _single(self) -> bool:
         return self._binding.token_mode == "single"  # noqa: S105
 
+    def flush_unsaved_state(self) -> None:
+        """Retry a device state save that failed after an earlier server answer."""
+        self._binding.flush_unsaved()
+
     def _authorization(self) -> str:
         if not self._binding.is_enrolled():
-            if self._binding.activation_mode == "off":
-                _log.info(_ENROLLING_NOW_NO_PROMPT_MESSAGE)
-            else:
-                _log.info(_ENROLLING_NOW_MESSAGE)
+            _log.info(_ENROLLING_NOW_MESSAGE)
             self._enroll()
         if self._single():
             return self._normal_authorization()
         return self._session.get_authorization()
+
+    def _begin(self) -> tuple[str, str | None]:
+        """Return (authorization, activation secret or None).
+
+        With a secret, the activation lock is held and the caller must release it once the
+        answer is handled; requests that wait here then re-read the state.
+        """
+        lock = self._binding.activation_lock
+        held = False
+        try:
+            if self._binding.pending_activation() is not None:
+                lock.acquire()
+                held = True
+            authorization = self._authorization()
+            if not held and self._binding.pending_activation() is not None:
+                lock.acquire()
+                held = True
+                authorization = self._authorization()
+            secret = self._binding.pending_activation() if held else None
+        except BaseException:
+            if held:
+                lock.release()
+            raise
+        if held and secret is None:
+            lock.release()
+        return authorization, secret
 
     def _refreshed_authorization(self) -> str:
         if self._single():
@@ -706,16 +874,51 @@ class TradingAuth(httpx.Auth):
         request.headers.update(headers)
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        authorization = self._authorization()
-        activation = self._binding.take_activation()
-        if activation is not None:
-            request.headers["X-Enrollment-Id"], request.headers["X-Activation"] = activation
+        authorization, secret = self._begin()
+        if secret is None:
+            response = yield from self._send(request, authorization)
+            self._raise_for_refusal(request, response)
+            return
+        try:
+            request.headers["X-Activation"] = secret
+            response = yield from self._send(request, authorization)
+            self._settle_activation(request, response, secret)
+        finally:
+            self._binding.activation_lock.release()
+
+    def _send(
+        self, request: httpx.Request, authorization: str
+    ) -> Generator[httpx.Request, httpx.Response, httpx.Response]:
         self._sign(request, authorization)
         response = yield request
         if self._is_token_problem(response):
             self._sign(request, self._refreshed_authorization())
             response = yield request
-        self._raise_for_refusal(request, response)
+        return response
+
+    def _settle_activation(
+        self, request: httpx.Request, response: httpx.Response, secret: str
+    ) -> None:
+        """Apply the activation request's answer to the local state, then raise as usual."""
+        status = response.status_code
+        code = None if response.is_success else _find_code(response, _ACTIVATION_CODES)
+        if status == 400 and code in _ACTIVATION_FAILED_CODES:
+            # Another request may have activated the device meanwhile; keep that enrollment.
+            if self._binding.is_active() or not self._binding.activation_refused(secret):
+                raise_for_status(response)
+            self._session.invalidate()
+            _log.warning("device_activation_failed", code=code)
+            raise EnrollmentError(_ACTIVATION_FAILED_MESSAGE, code=code)
+        if code in _UNENROLL_CODES:
+            self._binding.activation_refused(secret)
+            self._session.invalidate()
+        elif response.is_success:
+            if _is_gateway_block(response):
+                raise_for_status(response)
+            self._binding.activation_accepted(secret)
+        elif 400 <= status < 500 and status not in (401, 403, 429):
+            self._binding.activation_accepted(secret)
+        self._raise_for_refusal(response.request, response)
 
     def _raise_for_refusal(self, request: httpx.Request, response: httpx.Response) -> None:
         if response.is_success:
@@ -774,6 +977,7 @@ class RequestAuth(httpx.Auth):
         return needs_signing(request.method, _relative_path(request, self._base_path), self._policy)
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        self._trading.flush_unsaved_state()
         if self._needs_signing(request):
             yield from self._trading.auth_flow(request)
         else:

@@ -70,7 +70,6 @@ class SigningFake(FakeSigner):
 def contract_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests cover contract 0.1.0: trading token from the signed login."""
     monkeypatch.setattr(_device, "TOKEN_MODE", "trading")
-    monkeypatch.setattr(_device, "ACTIVATION", "login")
 
 
 @pytest.fixture(autouse=True)

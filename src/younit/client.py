@@ -292,14 +292,18 @@ class Client:
     def enroll_device(self) -> dict[str, Any]:
         """Enroll this computer for trading.
 
-        Each account trades from one enrolled computer. With the default EFG
-        gateway design, enrolling registers the chip key with the server and
-        shows no prompt; the server completes the enrollment on the first
-        signed order. Modes that send an activation secret show a Windows
-        administrator prompt once.
+        Each account trades from one enrolled computer. Enrolling registers
+        the chip key with the server and shows a Windows administrator prompt
+        once, to compute the activation secret. With the default EFG gateway
+        design the device then stays pending until the next signed order
+        request, which carries the secret (``X-Activation``) and completes the
+        activation; the SDK never sends an order by itself. The pending secret
+        is kept in the local device state, so a restart does not lose it.
 
         Returns:
-            ``{"device_id": ..., "status": "enrolled"}``.
+            ``{"device_id": ..., "status": "pending_activation"}`` after a new
+            enrollment, or ``{"device_id": ..., "status": "enrolled"}`` when the
+            server already knows this computer (or with the signed login design).
 
         Raises:
             DeviceBindingError: A subclass describing why enrollment failed.
@@ -310,7 +314,10 @@ class Client:
         return result
 
     def device_status(self) -> dict[str, Any]:
-        """Local enrollment state plus the signer's chip and key status (no server call)."""
+        """Local enrollment state plus the signer's chip and key status (no server call).
+
+        Never includes the activation secret.
+        """
         status = self._device.local_status()
         signer_status = self._get_signer().status()
         status["chip"] = signer_status.get("chip")

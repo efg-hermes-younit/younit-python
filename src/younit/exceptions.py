@@ -31,7 +31,8 @@ Hierarchy::
         ├── DeviceNotEnrolled      # no local enrollment for trading
         ├── EnrollmentRateLimited  # too_many_enrollments
         ├── EnrollmentExpired      # enrollment_expired
-        ├── EnrollmentError        # activation_failed, attestation_rejected
+        ├── EnrollmentError        # activation_failed, attestation_rejected; also
+        │                          # enrollment_expired on the first signed order
         ├── DeviceRejected         # device refused for this account
         └── TradingAuthError       # signed request or trading token refused
 """
@@ -266,7 +267,11 @@ class EnrollmentExpired(DeviceBindingError):  # noqa: N818
 
 
 class EnrollmentError(DeviceBindingError):
-    """The server refused the chip proof or the chip's answer."""
+    """The server refused the chip proof or the chip's answer.
+
+    Also raised when the first signed order request is refused with
+    ``activation_failed`` or ``enrollment_expired``; enroll this computer again.
+    """
 
 
 class DeviceRejected(DeviceBindingError):  # noqa: N818
