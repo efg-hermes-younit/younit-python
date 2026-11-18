@@ -30,6 +30,16 @@ from younit.mcp_server.safety import (
 from younit.models.funds import Fund
 from younit.models.orders import Order
 
+
+@pytest.fixture(autouse=True)
+def _fast_order_stream(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Short stream waits so order tools never wait seconds in these tests."""
+    stream = mcp_server._OrderStream(up_timeout=0.05, status_timeout=0.05, idle_timeout=60)
+    monkeypatch.setattr(mcp_server, "_order_stream", stream)
+    yield
+    stream.stop()
+
+
 WRITE_TOOLS = {
     "buy",
     "sell",

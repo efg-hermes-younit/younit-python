@@ -26,9 +26,12 @@ from __future__ import annotations
 
 import argparse
 import functools
+import math
 import re
 import sys
 import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict
 from importlib import resources
@@ -47,7 +50,7 @@ from younit.mcp_server.safety import (
     check_order_inputs,
     check_order_value,
 )
-from younit.models.streaming import OrderUpdate, SymbolUpdate
+from younit.models.streaming import OrderUpdate, Subscription, SymbolUpdate
 
 # ---------------------------------------------------------------------------
 # Server and state initialisation
@@ -59,12 +62,24 @@ INSTRUCTIONS = (
     "20 per minute each. If a tool reports rate limited, wait at least 60 seconds and do not "
     "retry in a loop. Never retry an order tool that timed out or failed: call list_orders "
     "first to check whether it was placed. Read younit_guide('fair-trading') before placing "
-    "orders for a strategy."
+    "orders for a strategy. Stock order tools report the status from the live order stream. "
+    "If the status is unknown, check with streaming_orders(order_id) or list_orders; never "
+    "resend an order to find out. Fund orders are processed at the daily price; check them "
+    "later with list_orders."
 )
 RATE_LIMITED_MESSAGE = (
     "Rate limited by Younit. Wait at least 60 seconds before the next call; "
     "do not retry immediately."
 )
+STATUS_UNKNOWN_HINT = (
+    "Status not confirmed yet. Call streaming_orders(order_id=...) or list_orders to check. "
+    "Do not place the order again."
+)
+FUND_ORDER_HINT = (
+    "Fund orders are processed at the fund's daily price, not instantly. Check the status "
+    "later with list_orders or the fund order history; do not place the order again."
+)
+STREAMING_ORDERS_MAX_TIMEOUT = 30.0
 
 app = FastMCP("younit", instructions=INSTRUCTIONS)
 
@@ -130,6 +145,250 @@ def _check_fund_order(fund_id: int, qty: int, price: float, safety: SafetySettin
     check_order_inputs(qty, price)
     if safety.max_order_value_egp > 0:
         check_order_value(qty, _fund_prices.price(fund_id, _fetch_fund_prices), safety)
+
+
+# ---------------------------------------------------------------------------
+# Shared live order stream (stock orders only)
+# ---------------------------------------------------------------------------
+
+
+def _update_dict(update: OrderUpdate) -> dict[str, Any]:
+    return {slot: getattr(update, slot) for slot in update.__slots__}
+
+
+def _matches(update: OrderUpdate, order_id: int | str) -> bool:
+    # UNCONFIRMED live: order_number is assumed to equal the REST order ID.
+    return (update.order_number or "").strip() == str(order_id)
+
+
+class _OrderStream:
+    """One shared ActiveOrders subscription for the stock order tools.
+
+    Streaming problems never stop, delay (beyond ``up_timeout``) or change an order:
+    every method here swallows streaming errors and reports "not up" instead.
+    """
+
+    def __init__(
+        self,
+        *,
+        up_timeout: float = 3.0,
+        status_timeout: float = 8.0,
+        idle_timeout: float = 300.0,
+        buffer_size: int = 200,
+        poll_interval: float = 0.05,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.up_timeout = up_timeout
+        self.status_timeout = status_timeout
+        self.idle_timeout = idle_timeout
+        self._poll_interval = poll_interval
+        self._clock = clock
+        self._cond = threading.Condition()
+        # (sequence number, time received, update); the sequence orders updates exactly.
+        self._updates: deque[tuple[int, float, OrderUpdate]] = deque(maxlen=buffer_size)
+        self._seq = 0
+        self._client: Client | None = None
+        self._sub: Subscription | None = None
+        self._failed = False
+        self._starter: threading.Thread | None = None
+        self._generation = 0
+        self._idle_timer: threading.Timer | None = None
+
+    def mark(self) -> int:
+        """Position in the update sequence; later updates have a higher number."""
+        with self._cond:
+            return self._seq
+
+    # -- subscription lifecycle ---------------------------------------------
+
+    def ensure_up(self, client: Client) -> bool:
+        """Start (or restart) the subscription and wait up to ``up_timeout`` for it.
+
+        Returns:
+            True if the subscription is up. Never raises.
+        """
+        try:
+            self.touch()
+            old: tuple[Client | None, Subscription | None] = (None, None)
+            with self._cond:
+                sub = self._sub
+                if sub is not None and not self._failed and _is_subscribed(sub):
+                    return True
+                healthy = sub is not None and not self._failed and _is_active(sub)
+                starting = self._starter is not None and self._starter.is_alive()
+                need_start = not healthy and not starting
+                if need_start:
+                    old = self._detach_locked()
+            if need_start:
+                _safe_unsubscribe(*old)  # never two order subscriptions at once
+                with self._cond:
+                    self._start_locked(client)
+            deadline = self._clock() + self.up_timeout
+            while True:
+                with self._cond:
+                    sub = self._sub
+                    failed = self._failed
+                if sub is not None and _is_subscribed(sub):
+                    return True
+                if failed or self._clock() >= deadline:
+                    return False
+                time.sleep(self._poll_interval)
+        except Exception:  # streaming must never affect the order
+            return False
+
+    def is_up(self) -> bool:
+        with self._cond:
+            sub = self._sub
+            failed = self._failed
+        return sub is not None and not failed and _is_subscribed(sub)
+
+    def _start_locked(self, client: Client) -> None:
+        self._generation += 1
+        generation = self._generation
+        self._client = client
+        self._failed = False
+
+        def _subscribe() -> None:
+            try:
+                sub = client.streaming.subscribe_orders(
+                    on_update=self._on_update, on_error=self._on_error
+                )
+            except Exception:
+                with self._cond:
+                    if generation == self._generation:
+                        self._failed = True
+                return
+            with self._cond:
+                if generation == self._generation:
+                    self._sub = sub
+                    return
+            # Stopped or restarted meanwhile: never keep a second subscription.
+            _safe_unsubscribe(client, sub)
+
+        self._starter = threading.Thread(target=_subscribe, name="younit-order-stream", daemon=True)
+        self._starter.start()
+
+    def _detach_locked(self) -> tuple[Client | None, Subscription | None]:
+        sub, client = self._sub, self._client
+        self._sub = None
+        return client, sub
+
+    def stop(self) -> None:
+        """Unsubscribe (idle timeout, shutdown or client close). Safe to call any time."""
+        with self._cond:
+            self._generation += 1  # a starter still running unsubscribes its result
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            old = self._detach_locked()
+            self._updates.clear()
+            self._failed = False
+        _safe_unsubscribe(*old)
+
+    def touch(self) -> None:
+        """(Re)start the idle timer: unsubscribe after ``idle_timeout`` without a call."""
+        with self._cond:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+            timer = threading.Timer(self.idle_timeout, self.stop)
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
+
+    # -- updates --------------------------------------------------------------
+
+    def _on_update(self, update: OrderUpdate) -> None:
+        with self._cond:
+            self._seq += 1
+            self._updates.append((self._seq, self._clock(), update))
+            self._cond.notify_all()
+
+    def _on_error(self, _exc: Exception) -> None:
+        with self._cond:
+            self._failed = True  # reconnect on the next stock order call
+            self._cond.notify_all()
+
+    def _latest_locked(self, order_id: int | None, after: int | None) -> OrderUpdate | None:
+        for seq, _received, update in reversed(self._updates):
+            if after is not None and seq <= after:
+                break
+            if order_id is None or _matches(update, order_id):
+                return update
+        return None
+
+    def wait_for(
+        self, order_id: int | None, after: int | None, timeout: float
+    ) -> OrderUpdate | None:
+        """Newest buffered or new update for ``order_id`` after sequence ``after``."""
+        deadline = self._clock() + timeout
+        with self._cond:
+            while True:
+                found = self._latest_locked(order_id, after)
+                if found is not None:
+                    return found
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(min(remaining, 0.5))
+
+
+def _is_subscribed(sub: Subscription) -> bool:
+    try:
+        return bool(sub._ls_subscription.isSubscribed())
+    except Exception:
+        return False
+
+
+def _is_active(sub: Subscription) -> bool:
+    # Lightstreamer keeps an active subscription and resubscribes after a reconnect.
+    try:
+        return bool(sub._ls_subscription.isActive())
+    except Exception:
+        return False
+
+
+def _safe_unsubscribe(client: Client | None, sub: Subscription | None) -> None:
+    if client is None or sub is None:
+        return
+    try:
+        client.streaming.unsubscribe(sub)
+    except Exception as exc:
+        print(f"Order stream unsubscribe failed ({type(exc).__name__}).", file=sys.stderr)
+
+
+_order_stream = _OrderStream()
+
+
+def _start_order_stream(client: Client) -> tuple[bool, int]:
+    """Make sure the shared stream is up before a stock order is sent (max 3 s)."""
+    up = _order_stream.ensure_up(client)
+    return up, _order_stream.mark()
+
+
+def _with_live_status(
+    result: dict[str, Any], order_id: int | None, stream_up: bool, sent_after: int
+) -> dict[str, Any]:
+    """Add the order's status from the live stream, or "unknown" with a hint."""
+    update = None
+    if stream_up and order_id is not None:
+        try:
+            update = _order_stream.wait_for(order_id, sent_after, _order_stream.status_timeout)
+        except Exception:
+            update = None
+    try:
+        _order_stream.touch()  # idle time counts from the end of the last stock order call
+    except Exception:  # noqa: S110 - the idle timer must never affect the order result
+        pass
+    if update is None:
+        result["live_status"] = "unknown"
+        result["hint"] = STATUS_UNKNOWN_HINT
+    else:
+        result["live_status"] = {
+            "status_ui": update.status_ui,
+            "executed_quantity": update.executed_quantity,
+            "quantity": update.quantity,
+        }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -716,33 +975,46 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
 
 
 @_tool()
-def streaming_orders(timeout_seconds: float = 5.0) -> dict[str, Any] | None:
-    """Get a single real-time order status snapshot from the live order feed.
+def streaming_orders(
+    timeout_seconds: float = 5.0, order_id: int | None = None
+) -> dict[str, Any] | None:
+    """Get a real-time order status update from the live order feed (stock orders).
 
-    Subscribes to the ActiveOrders Lightstreamer stream and returns the first
-    order update received. Recommended after placing an order to confirm
-    status without polling the REST endpoint.
+    Use this to check a stock order whose status was "unknown". If order_id is
+    given, only updates for that order are returned. Never resend an order to
+    find out its status.
 
     Args:
-        timeout_seconds: How long to wait for an order update before giving up.
+        timeout_seconds: How long to wait for an update, at most 30 seconds.
             Default 5 seconds. Returns null if no update is received.
+        order_id: Only return updates for this order (optional).
 
     Returns:
         Dict with order update data (order_number, status_ui, quantity,
         executed_quantity, etc.) or null if no update within the timeout.
     """
+    timeout = timeout_seconds if math.isfinite(timeout_seconds) else 0.0
+    timeout = max(0.0, min(timeout, STREAMING_ORDERS_MAX_TIMEOUT))
+
+    # Reuse the shared subscription when it is up: never two order subscriptions.
+    if _order_stream.is_up():
+        update = _order_stream.wait_for(order_id, None, timeout)
+        return _update_dict(update) if update is not None else None
+
     client = _get_client()
     event: threading.Event = threading.Event()
     result: list[dict[str, Any]] = []
 
     def _on_update(update: OrderUpdate) -> None:
-        if not result:
-            result.append({slot: getattr(update, slot) for slot in update.__slots__})
+        if not result and (order_id is None or _matches(update, order_id)):
+            result.append(_update_dict(update))
             event.set()
 
     sub = client.streaming.subscribe_orders(on_update=_on_update)
-    event.wait(timeout=timeout_seconds)
-    client.streaming.unsubscribe(sub)
+    try:
+        event.wait(timeout=timeout)
+    finally:
+        _safe_unsubscribe(client, sub)
     return result[0] if result else None
 
 
@@ -799,7 +1071,9 @@ def _register_write_tools() -> None:
         client = _get_client()
         check_order_value(qty, limit, safety)
         _order_counter.reserve(safety)
-        return client.buy(symbol=symbol, qty=qty, limit=limit).model_dump(mode="json")
+        stream_up, sent_after = _start_order_stream(client)
+        result = client.buy(symbol=symbol, qty=qty, limit=limit).model_dump(mode="json")
+        return _with_live_status(result, result.get("order_id"), stream_up, sent_after)
 
     @_tool()
     def sell(
@@ -845,8 +1119,10 @@ def _register_write_tools() -> None:
         client = _get_client()
         check_order_value(qty, limit, safety)
         _order_counter.reserve(safety)
+        stream_up, sent_after = _start_order_stream(client)
         result = client.sell(symbol=symbol, qty=qty, limit=limit, settlement=settlement)
-        return result.model_dump(mode="json")
+        dumped = result.model_dump(mode="json")
+        return _with_live_status(dumped, dumped.get("order_id"), stream_up, sent_after)
 
     @_tool()
     def buy_fund(fund_id: int, qty: int, price: float, is_ipo_fund: bool = False) -> dict[str, Any]:
@@ -876,7 +1152,7 @@ def _register_write_tools() -> None:
         _check_fund_order(fund_id, qty, price, safety)
         _order_counter.reserve(safety)
         result = client.buy_fund(fund_id=fund_id, qty=qty, price=price, is_ipo_fund=is_ipo_fund)
-        return result.model_dump(mode="json")
+        return {**result.model_dump(mode="json"), "hint": FUND_ORDER_HINT}
 
     @_tool()
     def sell_fund(fund_id: int, qty: int, price: float) -> dict[str, Any]:
@@ -904,7 +1180,7 @@ def _register_write_tools() -> None:
         _check_fund_order(fund_id, qty, price, safety)
         _order_counter.reserve(safety)
         result = client.sell_fund(fund_id=fund_id, qty=qty, price=price)
-        return result.model_dump(mode="json")
+        return {**result.model_dump(mode="json"), "hint": FUND_ORDER_HINT}
 
     @_tool()
     def cancel_order(order_id: int) -> dict[str, Any]:
@@ -922,8 +1198,12 @@ def _register_write_tools() -> None:
         Returns:
             Dict with {"success": true} if the cancellation was accepted.
         """
-        success = _get_client().cancel_order(order_id)
-        return {"success": success, "order_id": order_id}
+        client = _get_client()
+        stream_up, sent_after = _start_order_stream(client)
+        success = client.cancel_order(order_id)
+        return _with_live_status(
+            {"success": success, "order_id": order_id}, order_id, stream_up, sent_after
+        )
 
     @_tool()
     def cancel_fund_order(order_id: int) -> dict[str, Any]:
@@ -942,7 +1222,7 @@ def _register_write_tools() -> None:
             Dict with {"success": true} if the cancellation was accepted.
         """
         success = _get_client().cancel_fund_order(order_id)
-        return {"success": success, "order_id": order_id}
+        return {"success": success, "order_id": order_id, "hint": FUND_ORDER_HINT}
 
     @_tool()
     def amend_order(
@@ -988,8 +1268,11 @@ def _register_write_tools() -> None:
                     "cap because the current quantity is unknown. Pass qty explicitly."
                 )
             check_order_value(effective_qty, effective_price, safety)
+        stream_up, sent_after = _start_order_stream(client)
         success = client.amend_order(order_id, qty=qty, price=price)
-        return {"success": success, "order_id": order_id}
+        return _with_live_status(
+            {"success": success, "order_id": order_id}, order_id, stream_up, sent_after
+        )
 
 
 _WRITE_TOOL_NAMES = (
@@ -1101,12 +1384,26 @@ directory, environment variables take precedence):
             file=sys.stderr,
         )
 
-    # Start the server
-    if args.transport == "stdio":
-        app.run(transport="stdio")
-    else:
-        app.settings.port = args.port
-        app.run(transport="sse")
+    # Start the server. The shared order stream is unsubscribed and the client
+    # closed when the server stops, on every path.
+    try:
+        if args.transport == "stdio":
+            app.run(transport="stdio")
+        else:
+            app.settings.port = args.port
+            app.run(transport="sse")
+    finally:
+        shutdown()
+
+
+def shutdown() -> None:
+    """Unsubscribe the shared order stream, then close the SDK client."""
+    _order_stream.stop()
+    if _client is not None:
+        try:
+            _client.close()
+        except Exception as exc:
+            print(f"Client close failed ({type(exc).__name__}).", file=sys.stderr)
 
 
 if __name__ == "__main__":

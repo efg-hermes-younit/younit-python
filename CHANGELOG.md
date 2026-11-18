@@ -16,6 +16,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - MCP server: the guides are served as resources (`younit://guides/<name>`) and through a read-only `younit_guide(topic)` tool (`setup`, `good-practices`, `rate-limits`, `fair-trading`).
 - MCP server: instructions for the AI at start (real money, rate limits, no retry loops, check `list_orders` before resending an order, read the fair-trading guide first).
 - MCP server: read-only `list_orders` tool for the client's open and recent orders. Every order tool tells the AI not to retry after a timeout or failure and to call `list_orders` first.
+- MCP server: stock order tools (`buy`, `sell`, `amend_order`, `cancel_order`) add the order's live status (`status_ui`, executed and total quantity) from one shared order-stream subscription. If no status arrives within 8 seconds, or streaming is unavailable, they return `live_status: "unknown"` with a hint to check with `streaming_orders(order_id)` or `list_orders` instead of resending. The order request itself is unchanged. The subscription is closed after 5 minutes without a stock order call and when the server stops.
+- MCP server: fund order tools (`buy_fund`, `sell_fund`, `cancel_fund_order`) return a hint that fund orders are processed at the daily price and should be checked later, not placed again.
+- MCP server: `streaming_orders` takes an optional `order_id` filter.
 
 ### Changed
 - The profile ID is now looked up once and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order. In real mode it is read from buying power, with the embedded-trading balance endpoint as the fallback. In simulation mode it is read from the balance endpoint, with buying power as the fallback.
@@ -25,6 +28,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - MCP server: `account_info` masks the email address and mobile number (for example `a***@domain`, `+20******1234`); the full values are no longer sent to the AI.
 - MCP server: the value cap for fund orders (`buy_fund`, `sell_fund`) now uses quantity x the fund's latest price from the fund list, never the price the AI sends, so a low price can no longer slip a large order under the cap. The fund list is read at most once per Cairo day. If the price cannot be fetched, the order is refused ("Could not get the fund's latest price, so the order value cannot be checked. Try again later.").
 - MCP server: every order tool (including `amend_order`) now refuses a zero, negative or non-numeric quantity or price even when the value cap is disabled.
+- MCP server: `streaming_orders` waits at most 30 seconds, and always unsubscribes before returning (success, timeout or error).
 - The signer is now picked per platform from `younit/_bin/<os>-<processor>/` (Windows x64, also used on Windows on ARM; Linux x64 and ARM64; macOS Apple silicon). Only the Windows signer ships in this release. Windows behavior is unchanged.
 - On Linux and macOS, device activation runs without an administrator prompt, and the enrollment notice no longer mentions Windows there.
 - When trading is not available on a computer (no signer for the platform, signer missing, or signer not executable), the error now names the OS, processor and SDK version and asks the user to contact support@younit.io with the message. Market data and account features still work.

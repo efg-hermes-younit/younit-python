@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -18,6 +19,15 @@ from younit.models.market_data import StockInfo
 from younit.models.orders import Order
 from younit.models.portfolio import FundPosition, Position
 from younit.models.streaming import TopMover
+
+
+@pytest.fixture(autouse=True)
+def _fast_order_stream(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Short stream waits so order tools never wait seconds in these tests."""
+    stream = mcp_server._OrderStream(up_timeout=0.05, status_timeout=0.05, idle_timeout=60)
+    monkeypatch.setattr(mcp_server, "_order_stream", stream)
+    yield
+    stream.stop()
 
 
 def _sell_fn():
@@ -358,7 +368,7 @@ class TestFundOrderTools:
         result = cancel_fund_order(order_id=123)
 
         mock_client.cancel_fund_order.assert_called_once_with(123)
-        assert result == {"success": True, "order_id": 123}
+        assert result == {"success": True, "order_id": 123, "hint": mcp_server.FUND_ORDER_HINT}
 
 
 class TestAmendOrderSafetyCheck:
@@ -396,7 +406,12 @@ class TestAmendOrderSafetyCheck:
         amend_order = _amend_order_fn()
         result = amend_order(order_id=1, qty=100, price=50.0)  # 5,000 EGP < 100,000
 
-        assert result == {"success": True, "order_id": 1}
+        assert result == {
+            "success": True,
+            "order_id": 1,
+            "live_status": "unknown",
+            "hint": mcp_server.STATUS_UNKNOWN_HINT,
+        }
         mock_client.amend_order.assert_called_once_with(1, qty=100, price=50.0)
 
     def test_partial_qty_only_amendment_uses_current_price_for_check(self) -> None:
@@ -443,7 +458,12 @@ class TestAmendOrderSafetyCheck:
         amend_order = _amend_order_fn()
         result = amend_order(order_id=1, qty=1_000_000, price=10_000.0)
 
-        assert result == {"success": True, "order_id": 1}
+        assert result == {
+            "success": True,
+            "order_id": 1,
+            "live_status": "unknown",
+            "hint": mcp_server.STATUS_UNKNOWN_HINT,
+        }
 
     def test_missing_qty_and_price_rejected_before_touching_client(self) -> None:
         mock_client = MagicMock()
