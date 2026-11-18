@@ -85,7 +85,9 @@ After waiting, check whether the order you wanted is still sensible. Prices may 
 
 ## 7. Watch your orders with streaming
 
-`buy()`, `sell()` and the other order calls return as soon as Younit accepts the request, with the order ID. The status on the returned order is usually empty: whether the order fills, partly fills or is rejected is decided afterwards. Do not build your logic on that status.
+`buy()`, `sell()` and the other order calls return as soon as Younit accepts the request, with the order ID. By default (`confirm=True`) they also look the order up once and fill in its status at that moment, for example "Accepted". That is a snapshot: whether the order then fills, partly fills or is rejected happens afterwards, and the returned order does not change. Do not build your logic on it.
+
+If you watch orders with the stream, you can pass `confirm=False` to skip that extra lookup (one read request per order).
 
 Subscribe to the order stream instead, **before** you place the order, so you see every update from the first one:
 
