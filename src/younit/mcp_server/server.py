@@ -40,8 +40,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 from younit.client import Client
 from younit.exceptions import AuthError, ConfigError, EFGError, RateLimited
 from younit.mcp_server.safety import (
+    FUND_PRICE_UNAVAILABLE_MESSAGE,
     DailyOrderCounter,
+    FundPriceCache,
     SafetySettings,
+    check_order_inputs,
     check_order_value,
 )
 from younit.models.streaming import OrderUpdate, SymbolUpdate
@@ -70,6 +73,9 @@ _client: Client | None = None
 _safety: SafetySettings | None = None
 _startup_error: str | None = None
 _order_counter: DailyOrderCounter = DailyOrderCounter()
+# Funds are listed on market 1; fund orders carry no market.
+_FUND_MARKET_ID = 1
+_fund_prices: FundPriceCache = FundPriceCache()
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -103,6 +109,27 @@ def _get_safety() -> SafetySettings:
     if _safety is None:
         raise RuntimeError("MCP server not initialised. Call main() first.")
     return _safety
+
+
+def _fetch_fund_prices() -> list[tuple[int | None, float | None]]:
+    try:
+        funds = _get_client().list_funds(market_id=_FUND_MARKET_ID)
+    except RateLimited:
+        raise
+    except Exception:
+        raise ValueError(FUND_PRICE_UNAVAILABLE_MESSAGE) from None
+    return [(fund.fund_id, fund.nav) for fund in funds]
+
+
+def _check_fund_order(fund_id: int, qty: int, price: float, safety: SafetySettings) -> None:
+    """Value a fund order at qty x the fund's latest price, never the price the AI sends.
+
+    The AI's price is still checked (it is sent with the order) but never used for
+    the cap.
+    """
+    check_order_inputs(qty, price)
+    if safety.max_order_value_egp > 0:
+        check_order_value(qty, _fund_prices.price(fund_id, _fetch_fund_prices), safety)
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +858,8 @@ def _register_write_tools() -> None:
         (unlike buy(), which allows an omitted limit for a market order).
 
         Safety controls apply:
-        - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty * price exceeds cap
+        - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty x the fund's latest price
+          (from the fund list, not the price passed here) exceeds the cap
         - EFG_MCP_MAX_DAILY_ORDERS: Rejects if daily order count reached
 
         Args:
@@ -845,7 +873,7 @@ def _register_write_tools() -> None:
         """
         safety = _get_safety()
         client = _get_client()
-        check_order_value(qty, price, safety)
+        _check_fund_order(fund_id, qty, price, safety)
         _order_counter.reserve(safety)
         result = client.buy_fund(fund_id=fund_id, qty=qty, price=price, is_ipo_fund=is_ipo_fund)
         return result.model_dump(mode="json")
@@ -857,7 +885,8 @@ def _register_write_tools() -> None:
         If this times out or fails, do not retry; call list_orders first.
 
         Safety controls apply:
-        - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty * price exceeds cap
+        - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty x the fund's latest price
+          (from the fund list, not the price passed here) exceeds the cap
         - EFG_MCP_MAX_DAILY_ORDERS: Rejects if daily order count reached
 
         Args:
@@ -872,7 +901,7 @@ def _register_write_tools() -> None:
         """
         safety = _get_safety()
         client = _get_client()
-        check_order_value(qty, price, safety)
+        _check_fund_order(fund_id, qty, price, safety)
         _order_counter.reserve(safety)
         result = client.sell_fund(fund_id=fund_id, qty=qty, price=price)
         return result.model_dump(mode="json")
@@ -945,6 +974,7 @@ def _register_write_tools() -> None:
         """
         if qty is None and price is None:
             return {"success": False, "error": "At least one of qty or price must be provided."}
+        check_order_inputs(qty, price)
         client = _get_client()
         safety = _get_safety()
         current = client.get_order(order_id)

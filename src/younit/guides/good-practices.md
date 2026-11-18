@@ -83,24 +83,47 @@ except RateLimited:
 
 After waiting, check whether the order you wanted is still sensible. Prices may have moved.
 
-## 7. Check before you retry an order
+## 7. Watch your orders with streaming
 
-If an order call fails with a network error or a timeout, the order may still have reached the exchange. Before you send it again, check your open orders (`client.list_orders()`) so you do not buy twice.
+`buy()`, `sell()` and the other order calls return as soon as Younit accepts the request, with the order ID. The status on the returned order is usually empty: whether the order fills, partly fills or is rejected is decided afterwards. Do not build your logic on that status.
 
-## 8. Test small, then grow
+Subscribe to the order stream instead, **before** you place the order, so you see every update from the first one:
+
+```python
+def on_order(update):
+    print(
+        f"Order {update.order_number}: {update.status_ui} "
+        f"({update.executed_quantity}/{update.quantity} filled)"
+    )
+
+
+with Client() as client:
+    client.streaming.subscribe_orders(on_update=on_order)  # subscribe first
+    order = client.buy_limit("COMI", 1, 70.0)
+    print("Sent, order ID", order.order_id)
+    input("Watching orders. Press Enter to stop.\n")
+```
+
+The stream sends an update every time one of your orders is placed, filled, amended or cancelled. It is faster than asking for the order again, and it does not count toward your rate limits. Keep the callback short: it runs on a background thread.
+
+## 8. Check before you retry an order
+
+If an order call fails with a network error or a timeout, the order may still have reached the exchange. Before you send it again, check the order stream or your orders (`client.list_orders()`) so you do not buy twice.
+
+## 9. Test small, then grow
 
 - Start with quantity 1 and limit prices far from the market, then cancel.
 - Watch your first runs live, during market hours, before leaving anything unattended.
 - Keep a stop switch: a simple way to end the program and cancel its open orders.
 
-## 9. Look after your API key
+## 10. Look after your API key
 
 - Keep it in a `.env` file or an environment variable, never in your code. Add `.env` to `.gitignore`.
 - Never paste it in a chat, a forum or a screenshot.
 - Keys expire 7 days after you create them. When you see "The API key is invalid, expired or revoked", create a new key on the Younit API Key page.
 - If a key leaks, revoke it immediately.
 
-## 10. One account, one set of limits
+## 11. One account, one set of limits
 
 Everything you run on the same account shares the same limits: two scripts, a notebook, and the MCP server in an AI assistant all count together. If you run several programs, give the important one (usually the trading one) most of the room.
 

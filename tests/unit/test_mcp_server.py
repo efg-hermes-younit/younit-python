@@ -11,8 +11,9 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from younit.exceptions import RateLimited
 from younit.mcp_server import server as mcp_server
-from younit.mcp_server.safety import SafetySettings
+from younit.mcp_server.safety import FundPriceCache, SafetySettings
 from younit.models.account import AccountInfo
+from younit.models.funds import Fund
 from younit.models.market_data import StockInfo
 from younit.models.orders import Order
 from younit.models.portfolio import FundPosition, Position
@@ -318,9 +319,13 @@ class TestFundOrderTools:
         mock_client.buy_fund.assert_called_once_with(fund_id=7, qty=1, price=1.0, is_ipo_fund=False)
         assert result["fund_id"] == 7
 
-    def test_buy_fund_rejects_order_exceeding_safety_cap(self) -> None:
+    def test_buy_fund_rejects_order_exceeding_safety_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         mock_client = MagicMock()
+        mock_client.list_funds.return_value = [Fund(securityID=7, price=100.0)]
         mcp_server._client = mock_client
+        monkeypatch.setattr(mcp_server, "_fund_prices", FundPriceCache())
         settings = SafetySettings.__new__(SafetySettings)
         settings.max_order_value_egp = 100  # tiny cap
         settings.max_daily_orders = 0
@@ -328,7 +333,7 @@ class TestFundOrderTools:
 
         buy_fund = _buy_fund_fn()
         with pytest.raises(ValueError, match="safety cap"):
-            buy_fund(fund_id=7, qty=1000, price=100.0)  # 100,000 EGP > 100
+            buy_fund(fund_id=7, qty=1000, price=100.0)  # 1000 x NAV 100 = 100,000 EGP > 100
 
         mock_client.buy_fund.assert_not_called()
 

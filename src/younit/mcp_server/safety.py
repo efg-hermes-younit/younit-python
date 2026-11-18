@@ -13,8 +13,10 @@ Safety settings:
   read-only: the LLM never sees buy/sell/cancel/amend tools.
 - ``EFG_MCP_MAX_ORDER_VALUE_EGP``: Cap on qty*price for any single order.
   While the cap is active, market orders (no limit price) are rejected because
-  their value cannot be bounded. Set to 0 to disable (not recommended in
-  production).
+  their value cannot be bounded. Fund orders are valued at the fund's latest
+  price from the fund list, never at the price the LLM sends. Set to 0 to
+  disable (not recommended in production). Quantity and price must be positive
+  numbers even when the cap is disabled.
 - ``EFG_MCP_MAX_DAILY_ORDERS``: Circuit breaker on orders sent to the API per
   Africa/Cairo calendar day. The count is in memory only, so it also resets
   when the server restarts. Set to 0 to disable.
@@ -34,7 +36,7 @@ import math
 import re
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -203,16 +205,87 @@ def _daily_limit_message(limit: int) -> str:
     )
 
 
+FUND_PRICE_UNAVAILABLE_MESSAGE = (
+    "Could not get the fund's latest price, so the order value cannot be checked. Try again later."
+)
+
+
+def check_order_inputs(qty: int | None, price: float | None) -> None:
+    """Raise unless every given quantity and price is a positive, finite number.
+
+    Runs for every order tool, also when the value cap is disabled. None means
+    "not given" (a market order, or an amend that keeps the current value).
+
+    Raises:
+        ValueError: With a clear message the LLM can relay to the user.
+    """
+    qty_ok = qty is None or (not isinstance(qty, bool) and qty > 0)
+    price_ok = price is None or (math.isfinite(price) and price > 0)
+    if not (qty_ok and price_ok):
+        raise ValueError(
+            f"Invalid order: quantity ({qty}) and limit price ({price}) must both be "
+            f"positive numbers."
+        )
+
+
+class FundPriceCache:
+    """Each fund's latest price from the fund list, fetched at most once per Cairo day.
+
+    Funds are priced once a day, so one fund-list read per day is enough for every
+    order. A failed fetch is not cached: the next fund order tries again.
+
+    Args:
+        clock: Returns the current time as a timezone-aware datetime. Defaults
+            to the real clock; override in tests.
+    """
+
+    def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
+        self._clock = clock or (lambda: datetime.now(CAIRO_TZ))
+        self._lock = threading.Lock()
+        self._prices: dict[int, float] = {}
+        self._date: date | None = None
+
+    def price(
+        self,
+        fund_id: int,
+        fetch: Callable[[], Iterable[tuple[int | None, float | None]]],
+    ) -> float:
+        """Return the fund's latest price, calling ``fetch`` once per Cairo day.
+
+        Args:
+            fund_id: The fund to price.
+            fetch: Returns ``(fund_id, price)`` pairs for every listed fund.
+                Its exceptions propagate (nothing is cached).
+
+        Raises:
+            ValueError: The fund is not listed or has no usable price.
+        """
+        today = self._clock().astimezone(CAIRO_TZ).date()
+        with self._lock:
+            if self._date != today:
+                self._prices = {
+                    fid: float(nav)
+                    for fid, nav in fetch()
+                    if fid is not None and nav is not None and math.isfinite(nav) and nav > 0
+                }
+                self._date = today
+            price = self._prices.get(fund_id)
+        if price is None:
+            raise ValueError(FUND_PRICE_UNAVAILABLE_MESSAGE)
+        return price
+
+
 def check_order_value(
     qty: int,
     price: float | None,
     settings: SafetySettings,
 ) -> None:
-    """Raise if the order value exceeds the configured cap.
+    """Raise if the order is invalid or its value exceeds the configured cap.
 
-    While the cap is active, an order with no limit price (a market order) is
-    rejected: its execution price is unknown at placement time, so its value
-    cannot be bounded.
+    Quantity and price are always checked (see :func:`check_order_inputs`), also
+    when the cap is disabled. While the cap is active, an order with no limit
+    price (a market order) is rejected: its execution price is unknown at
+    placement time, so its value cannot be bounded.
 
     Args:
         qty: Number of shares.
@@ -222,6 +295,7 @@ def check_order_value(
     Raises:
         ValueError: With a clear message the LLM can relay to the user.
     """
+    check_order_inputs(qty, price)
     if settings.max_order_value_egp <= 0:
         return  # Disabled
 
@@ -232,11 +306,6 @@ def check_order_value(
             f"safety cap of {cap:,.2f} EGP is active, because their value cannot be "
             f"verified. Ask the user for a limit price and retry with one, or "
             f"use the SDK directly."
-        )
-    if not (math.isfinite(price) and price > 0 and qty > 0):
-        raise ValueError(
-            f"Invalid order: quantity ({qty}) and limit price ({price}) must both be "
-            f"positive numbers."
         )
 
     value = qty * price
