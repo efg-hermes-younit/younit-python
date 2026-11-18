@@ -493,7 +493,19 @@ class Client:
                 stock_id=stock_id,
                 market_id=self._settings.default_market_id,
             )
-        except (APIError, httpx.HTTPError, ValueError) as exc:
+        except APIError as exc:
+            # A plain-text error body leaves only "HTTP <status>" in exc.message.
+            message = exc.message
+            if message == f"HTTP {exc.status_code}" and exc.response_body:
+                message = exc.response_body
+            _log.warning(
+                "profile_id_balance_failed",
+                error=type(exc).__name__,
+                status=exc.status_code,
+                message=message.strip()[:200],
+            )
+            return None
+        except (httpx.HTTPError, ValueError) as exc:
             _log.warning("profile_id_balance_failed", error=type(exc).__name__)
             return None
 

@@ -1063,6 +1063,41 @@ class TestProfileId:
         assert json.loads(order.calls.last.request.content)["profileID"] == 5151
         assert lookups["buying_power"].call_count == 1
 
+    @pytest.mark.parametrize(
+        ("balance", "expected"),
+        [
+            (
+                httpx.Response(400, text="ServiceChannel is in the Faulted state. " + "x" * 300),
+                ("ServiceChannel is in the Faulted state. " + "x" * 300)[:200],
+            ),
+            (httpx.Response(400, json={"data": None, "messages": ["bad stock"]}), "bad stock"),
+        ],
+        ids=["plain-text-body", "json-messages"],
+    )
+    def test_balance_400_warning_has_status_and_server_message(
+        self,
+        make_client: Callable[..., Client],
+        respx_mock: respx.MockRouter,
+        lookups: dict[str, respx.Route],
+        monkeypatch: pytest.MonkeyPatch,
+        balance: httpx.Response,
+        expected: str,
+    ) -> None:
+        lookups["balance"].mock(side_effect=[balance])
+        respx_mock.post(ORDER_URL).respond(200, json=PLACED)
+        client = make_client()
+
+        with structlog.testing.capture_logs() as logs:
+            monkeypatch.setattr("younit.client._log", structlog.get_logger("younit.client"))
+            client.buy("COMI", 1, confirm=False)
+
+        [warning] = [e for e in logs if e["event"] == "profile_id_balance_failed"]
+        assert warning["error"] == "BadRequest"
+        assert warning["status"] == 400
+        assert warning["message"] == expected
+        assert NORMAL_TOKENS[0] not in str(warning)
+        assert lookups["buying_power"].call_count == 1
+
     def test_buying_power_error_still_surfaces_on_buy(
         self,
         make_client: Callable[..., Client],
