@@ -63,21 +63,14 @@ AI_CLIENT_ENV_EXAMPLE = BRIDGE_PATH.parent / ".env.example"
 
 
 class TestEnvExample:
-    @pytest.mark.parametrize(
-        ("path", "simulation_line"),
-        [(ROOT_ENV_EXAMPLE, True), (AI_CLIENT_ENV_EXAMPLE, False)],
-    )
-    def test_limits_commented_out_and_simulation_only_in_root_file(
-        self, path: pathlib.Path, simulation_line: bool
-    ) -> None:
+    @pytest.mark.parametrize("path", [ROOT_ENV_EXAMPLE, AI_CLIENT_ENV_EXAMPLE])
+    def test_limits_commented_out_and_simulation_off(self, path: pathlib.Path) -> None:
         lines = path.read_text(encoding="utf-8").splitlines()
         for name in ("EFG_MCP_MAX_ORDER_VALUE_EGP", "EFG_MCP_MAX_DAILY_ORDERS"):
             assert any(line.startswith(f"# {name}=") for line in lines), name
             assert not any(line.startswith(f"{name}=") for line in lines), name
-        if simulation_line:
-            assert "EFG_SIMULATION=false" in lines
-        else:
-            assert "EFG_SIMULATION" not in "\n".join(lines)
+        assert "EFG_SIMULATION=false" in lines
+        assert "EFG_SIMULATION=true" not in lines
 
     def test_root_file_documents_readonly_as_a_commented_line(self) -> None:
         lines = ROOT_ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()

@@ -203,12 +203,64 @@ class TestSettings:
         )
         assert s.server_select_header == "real"
 
-    def test_env_examples_document_simulation_only_at_root(self) -> None:
+    def test_simulation_and_paper_trading_together_via_env_are_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TRADING_ID", "env-id")
+        monkeypatch.setenv("API_KEY", "env-key")
+        monkeypatch.setenv("EFG_SIMULATION", "true")
+        monkeypatch.setenv("EFG_PAPER_TRADING", "true")
+        with pytest.raises(ValidationError) as caught:
+            Settings()
+        assert config.SIMULATION_AND_PAPER_MESSAGE in str(caught.value)
+        assert config.SIMULATION_AND_PAPER_MESSAGE == (
+            "EFG_SIMULATION and EFG_PAPER_TRADING cannot both be true. Use paper trading to "
+            "practise strategies, or simulation to test the order path, not both."
+        )
+
+    @pytest.mark.parametrize("simulation_from", ["env", "argument"])
+    def test_client_paper_trading_with_simulation_on_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, simulation_from: str
+    ) -> None:
+        kwargs: dict[str, object] = {}
+        if simulation_from == "env":
+            monkeypatch.setenv("EFG_SIMULATION", "true")
+        else:
+            kwargs["simulation"] = True
+        with pytest.raises(ConfigError) as caught:
+            Client(
+                trading_id="test-id",
+                api_key="test-key",
+                paper_trading=True,
+                lazy_auth=True,
+                lazy_symbols=True,
+                **kwargs,  # type: ignore[arg-type]
+            )
+        assert str(caught.value) == (
+            f"Invalid configuration: {config.SIMULATION_AND_PAPER_MESSAGE}"
+        )
+
+    @pytest.mark.parametrize(
+        ("simulation", "paper_trading"), [(True, False), (False, True), (False, False)]
+    )
+    def test_each_test_mode_alone_is_accepted(self, simulation: bool, paper_trading: bool) -> None:
+        s = Settings(
+            trading_id="test-id",
+            api_key="test-key",
+            simulation=simulation,
+            paper_trading=paper_trading,
+        )
+        assert (s.simulation, s.paper_trading) == (simulation, paper_trading)
+
+    def test_env_examples_document_both_test_modes_off(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        root_lines = (root / ".env.example").read_text(encoding="utf-8").splitlines()
-        assert "EFG_SIMULATION=false" in root_lines
         ai_client_example = root / "examples" / "mcp" / "ai_client" / ".env.example"
-        assert "EFG_SIMULATION" not in ai_client_example.read_text(encoding="utf-8")
+        for path in (root / ".env.example", ai_client_example):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            assert "EFG_SIMULATION=false" in lines, path
+            assert "EFG_PAPER_TRADING=false" in lines, path
+            assert "EFG_SIMULATION=true" not in lines, path
+            assert "EFG_PAPER_TRADING=true" not in lines, path
 
     def test_mcp_tool_descriptions_do_not_mention_paper_trading(self) -> None:
         import asyncio

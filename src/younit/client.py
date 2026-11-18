@@ -207,6 +207,9 @@ class Client:
         except ValidationError as exc:
             details = "; ".join(
                 f"{error['loc'][0]}: {error['msg']}"
+                if error["loc"]
+                # Model-level errors (e.g. simulation + paper trading) have no field.
+                else error["msg"].removeprefix("Value error, ")
                 for error in exc.errors(include_input=False, include_context=False)
             )
             raise ConfigError(f"Invalid configuration: {details}") from None

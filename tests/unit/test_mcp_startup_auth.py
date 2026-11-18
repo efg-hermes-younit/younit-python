@@ -99,3 +99,25 @@ def test_other_startup_errors_keep_server_up(
     with pytest.raises(ToolError) as caught:
         _call_quote()
     assert expected in str(caught.value)
+
+
+def test_simulation_and_paper_trading_together_fail_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    run_calls: list[dict[str, Any]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from younit.config import SIMULATION_AND_PAPER_MESSAGE
+
+    monkeypatch.setenv("EFG_SIMULATION", "true")
+    monkeypatch.setenv("EFG_PAPER_TRADING", "true")
+
+    server.main()
+
+    assert server._client is None
+    assert run_calls == [{"transport": "stdio"}]
+    expected = f"Server failed to start: Invalid configuration: {SIMULATION_AND_PAPER_MESSAGE}"
+    assert server._startup_error == expected
+    assert expected in capsys.readouterr().err
+    with pytest.raises(ToolError) as caught:
+        _call_quote()
+    assert SIMULATION_AND_PAPER_MESSAGE in str(caught.value)

@@ -23,7 +23,7 @@ Example::
 
 from __future__ import annotations
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Confirmed production hosts. Hardcoded intentionally — no longer configurable
@@ -32,6 +32,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _BASE_URL = "https://tradingapis.efghermesone.com"
 _TOKEN_URL = f"{_BASE_URL}/api/public-keys/token"
 _STREAMING_URL = "https://iengine138.hermesonline.com/"
+
+SIMULATION_AND_PAPER_MESSAGE = (
+    "EFG_SIMULATION and EFG_PAPER_TRADING cannot both be true. Use paper trading to "
+    "practise strategies, or simulation to test the order path, not both."
+)
 
 
 class Settings(BaseSettings):
@@ -189,6 +194,13 @@ class Settings(BaseSettings):
         if not v or any(mid <= 0 for mid in v):
             raise ValueError("symbol_market_ids must be a non-empty list of positive integers")
         return tuple(dict.fromkeys(v))
+
+    @model_validator(mode="after")
+    def validate_test_modes(self) -> Settings:
+        """Refuse simulation and paper trading together (environment or constructor)."""
+        if self.simulation and self.paper_trading:
+            raise ValueError(SIMULATION_AND_PAPER_MESSAGE)
+        return self
 
     @property
     def server_select_header(self) -> str:

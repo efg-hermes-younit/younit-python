@@ -39,6 +39,12 @@ As a safety net, in paper mode the SDK refuses any request to the six order endp
 
 Paper order IDs are negative (-1, -2, ...), so they never collide with real order IDs. Real orders cannot be changed while paper trading is on. The paper profile ID is -1.
 
+## Paper trading vs simulation
+
+- **Simulation** (`EFG_SIMULATION=true`): orders go to EFG's simulation server. It only checks that orders reach the server (signing, device, gateway). Fills are not realistic; do not use it to judge a strategy.
+- **Paper trading** (`EFG_PAPER_TRADING=true`): no order leaves this computer. Real market data, Younit's own fill and fee rules. Real fills can differ (slippage, queue position, liquidity); treat results as a guide.
+- You cannot turn on both; the SDK refuses to start.
+
 ## Stock orders
 
 - **Market hours.** Orders are accepted Sunday to Thursday, 10:00 to 14:30 Cairo time. When the clock says open, the SDK confirms with the live market status (checked at most every 5 minutes) to catch holidays. "Trade at last" counts as closed. If the status cannot be read, the clock decides.
