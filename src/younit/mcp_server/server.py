@@ -25,15 +25,20 @@ Start with SSE (for networked deployment)::
 from __future__ import annotations
 
 import argparse
+import functools
+import re
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any
+from importlib import resources
+from typing import Any, Literal, TypeVar
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from younit.client import Client
-from younit.exceptions import AuthError, ConfigError, EFGError
+from younit.exceptions import AuthError, ConfigError, EFGError, RateLimited
 from younit.mcp_server.safety import (
     DailyOrderCounter,
     SafetySettings,
@@ -45,13 +50,45 @@ from younit.models.streaming import OrderUpdate, SymbolUpdate
 # Server and state initialisation
 # ---------------------------------------------------------------------------
 
-app = FastMCP("younit")
+INSTRUCTIONS = (
+    "Younit trades real money on the Egyptian Exchange. Limits per account: orders 20 per "
+    "minute and 4 per second (amends and cancels count); reads 200 per minute; heavy reads "
+    "20 per minute each. If a tool reports rate limited, wait at least 60 seconds and do not "
+    "retry in a loop. Never retry an order tool that timed out or failed: call list_orders "
+    "first to check whether it was placed. Read younit_guide('fair-trading') before placing "
+    "orders for a strategy."
+)
+RATE_LIMITED_MESSAGE = (
+    "Rate limited by Younit. Wait at least 60 seconds before the next call; "
+    "do not retry immediately."
+)
+
+app = FastMCP("younit", instructions=INSTRUCTIONS)
 
 # These are initialised in main() after argument parsing
 _client: Client | None = None
 _safety: SafetySettings | None = None
 _startup_error: str | None = None
 _order_counter: DailyOrderCounter = DailyOrderCounter()
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _tool() -> Callable[[_F], _F]:
+    """Register a tool; a 429 becomes one clear tool error (no retry inside the server)."""
+
+    def decorator(fn: _F) -> _F:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            try:
+                return fn(*args, **kwargs)
+            except RateLimited:
+                raise ToolError(RATE_LIMITED_MESSAGE) from None
+
+        app.tool()(wrapper)
+        return wrapper  # type: ignore[return-value]
+
+    return decorator
 
 
 def _get_client() -> Client:
@@ -73,7 +110,7 @@ def _get_safety() -> SafetySettings:
 # ---------------------------------------------------------------------------
 
 
-@app.tool()
+@_tool()
 def quote(symbol: str) -> dict[str, Any]:
     """Get the current price snapshot for an EGX-listed stock.
 
@@ -99,7 +136,7 @@ def quote(symbol: str) -> dict[str, Any]:
     return _get_client().quote(symbol).model_dump()
 
 
-@app.tool()
+@_tool()
 def market_status(market_id: int = 1, timeout_seconds: float = 8.0) -> str:
     """Check whether the EGX market is currently open or closed, live.
 
@@ -120,7 +157,7 @@ def market_status(market_id: int = 1, timeout_seconds: float = 8.0) -> str:
     return _get_client().market_status(market_id=market_id, timeout=timeout_seconds)
 
 
-@app.tool()
+@_tool()
 def get_safety_settings() -> dict[str, Any]:
     """Get the MCP server's effective safety settings (read-only; no credentials).
 
@@ -146,20 +183,120 @@ def get_safety_settings() -> dict[str, Any]:
     }
 
 
-@app.tool()
+@_tool()
 def account_info() -> dict[str, Any]:
-    """Get the authenticated client's account information and profile list.
+    """Get the authenticated client's account information.
 
-    Use this to retrieve the client's profile IDs, name, and sub-account details.
-    Profile IDs appear in this response and are required for order placement.
+    The email address and mobile number are masked (for example a***@domain and
+    +20******1234); the full values are never sent.
 
     Returns:
-        Dict with client profile information including profile IDs and names.
+        Dict with the client's account details.
     """
-    return _get_client().account_info().model_dump()
+    info = _get_client().account_info().model_dump()
+    info["email"] = _mask_email(info.get("email"))
+    info["mobile"] = _mask_mobile(info.get("mobile"))
+    return info
 
 
-@app.tool()
+def _mask_email(email: object) -> str | None:
+    if not isinstance(email, str) or not email.strip():
+        return None
+    local, sep, domain = email.strip().partition("@")
+    if not sep or not local or not domain:
+        return "***"
+    return f"{local[0]}***@{domain}"
+
+
+def _mask_mobile(mobile: object) -> str | None:
+    if not isinstance(mobile, str) or not mobile.strip():
+        return None
+    digits = re.sub(r"\D", "", mobile)
+    if len(digits) <= 6:
+        return "***"
+    prefix = "+" if mobile.strip().startswith("+") else ""
+    return f"{prefix}{digits[:2]}{'*' * (len(digits) - 6)}{digits[-4:]}"
+
+
+@_tool()
+def list_orders(market_id: int = 1) -> list[dict[str, Any]]:
+    """List the client's open and recent orders (read-only).
+
+    Use this before sending an order again after an order tool timed out or
+    failed: the order may already have reached the exchange.
+
+    Args:
+        market_id: Market identifier. 1 = EGX (default), 18 = NILEX.
+
+    Returns:
+        List of order rows as returned by the API (OrderId, StockId, Quantity,
+        Price, Status, ...).
+    """
+    return _get_client().list_orders(market_id=market_id)
+
+
+# ---------------------------------------------------------------------------
+# Guides (MCP resources and the younit_guide tool)
+# ---------------------------------------------------------------------------
+
+GUIDE_FILES: dict[str, str] = {
+    "readme": "README.md",
+    "trading-setup": "trading-setup.md",
+    "good-practices": "good-practices.md",
+    "rate-limits": "rate-limits.md",
+    "fair-trading": "fair-trading.md",
+}
+GUIDE_TOPICS: dict[str, str] = {
+    "setup": "trading-setup.md",
+    "good-practices": "good-practices.md",
+    "rate-limits": "rate-limits.md",
+    "fair-trading": "fair-trading.md",
+}
+
+
+def _read_guide(filename: str) -> str:
+    """Read a guide shipped in the package (works from an installed wheel)."""
+    return resources.files("younit").joinpath("guides", filename).read_text(encoding="utf-8")
+
+
+def _guide_reader(filename: str) -> Callable[[], str]:
+    def _guide() -> str:
+        return _read_guide(filename)
+
+    return _guide
+
+
+def _register_guide_resources() -> None:
+    for name, filename in GUIDE_FILES.items():
+        app.resource(
+            f"younit://guides/{name}",
+            name=f"guide-{name}",
+            description=f"Younit guide: {filename}",
+            mime_type="text/markdown",
+        )(_guide_reader(filename))
+
+
+_register_guide_resources()
+
+
+@_tool()
+def younit_guide(topic: Literal["setup", "good-practices", "rate-limits", "fair-trading"]) -> str:
+    """Return a Younit guide as Markdown text (read-only).
+
+    Read "fair-trading" before placing orders for a strategy, and "rate-limits"
+    before running anything that calls tools in a loop.
+
+    Args:
+        topic: One of "setup" (enrolling the computer, error messages),
+            "good-practices", "rate-limits" or "fair-trading".
+    """
+    filename = GUIDE_TOPICS.get(topic)
+    if filename is None:
+        raise ValueError(f"Unknown topic {topic!r}. Use one of: {', '.join(GUIDE_TOPICS)}.")
+    return _read_guide(filename)
+
+
+@_tool()
 def portfolio() -> dict[str, Any]:
     """Get the client's portfolio summary: cash, margin, and buying power.
 
@@ -173,7 +310,7 @@ def portfolio() -> dict[str, Any]:
     return _get_client().portfolio().model_dump()
 
 
-@app.tool()
+@_tool()
 def positions() -> list[dict[str, Any]]:
     """Get the client's current open stock positions on EGX.
 
@@ -188,7 +325,7 @@ def positions() -> list[dict[str, Any]]:
     return [p.model_dump() for p in _get_client().positions()]
 
 
-@app.tool()
+@_tool()
 def position(symbol: str) -> dict[str, Any] | None:
     """Get the client's position for a specific EGX stock.
 
@@ -204,7 +341,7 @@ def position(symbol: str) -> dict[str, Any] | None:
     return pos.model_dump() if pos else None
 
 
-@app.tool()
+@_tool()
 def positions_split(market_id: int = 1) -> dict[str, Any]:
     """Get the client's positions, reliably split into stocks vs funds.
 
@@ -231,7 +368,7 @@ def positions_split(market_id: int = 1) -> dict[str, Any]:
     }
 
 
-@app.tool()
+@_tool()
 def buying_power(symbol: str) -> dict[str, Any]:
     """Get buying power and profile information for a specific EGX stock.
 
@@ -249,7 +386,7 @@ def buying_power(symbol: str) -> dict[str, Any]:
     return _get_client().buying_power(symbol).model_dump()
 
 
-@app.tool()
+@_tool()
 def top_movers(market_id: int = 1, limit: int = 50) -> list[dict[str, Any]]:
     """Get today's top gaining and losing stocks on EGX, computed live.
 
@@ -281,7 +418,7 @@ def top_movers(market_id: int = 1, limit: int = 50) -> list[dict[str, Any]]:
     return [asdict(m) for m in _get_client().get_top_movers(market_id=market_id, limit=limit)]
 
 
-@app.tool()
+@_tool()
 def trending_stocks(market_id: int = 1) -> list[dict[str, Any]]:
     """Get the trending stocks on EGX right now.
 
@@ -299,7 +436,7 @@ def trending_stocks(market_id: int = 1) -> list[dict[str, Any]]:
     return [s.model_dump() for s in _get_client().trending_stocks(market_id=market_id)]
 
 
-@app.tool()
+@_tool()
 def search_stocks(query: str) -> list[dict[str, Any]]:
     """Search for EGX stocks by ticker symbol substring.
 
@@ -320,7 +457,7 @@ def search_stocks(query: str) -> list[dict[str, Any]]:
     return [s.model_dump() for s in _get_client().search_stocks(query)]
 
 
-@app.tool()
+@_tool()
 def get_order(order_id: int) -> dict[str, Any]:
     """Get the current status of an order.
 
@@ -338,7 +475,7 @@ def get_order(order_id: int) -> dict[str, Any]:
     return _get_client().get_order(order_id).model_dump(mode="json")
 
 
-@app.tool()
+@_tool()
 def funds(market_id: int = 1) -> list[dict[str, Any]]:
     """List all available mutual funds on EGX.
 
@@ -355,7 +492,7 @@ def funds(market_id: int = 1) -> list[dict[str, Any]]:
     return [f.model_dump(mode="json") for f in _get_client().list_funds(market_id=market_id)]
 
 
-@app.tool()
+@_tool()
 def fund_performance(fund_id: int, market_id: int = 1, filter_type: int = 3) -> dict[str, Any]:
     """Get performance chart data for a mutual fund.
 
@@ -375,7 +512,7 @@ def fund_performance(fund_id: int, market_id: int = 1, filter_type: int = 3) -> 
     return result.model_dump(mode="json")
 
 
-@app.tool()
+@_tool()
 def fund_positions(market_id: int = 1) -> list[dict[str, Any]]:
     """Get the client's current open fund positions.
 
@@ -395,7 +532,7 @@ def fund_positions(market_id: int = 1) -> list[dict[str, Any]]:
     return [p.model_dump() for p in _get_client().fund_positions(market_id=market_id)]
 
 
-@app.tool()
+@_tool()
 def stock_info(symbol: str) -> dict[str, Any]:
     """Get detailed trading information for a specific EGX stock.
 
@@ -413,7 +550,7 @@ def stock_info(symbol: str) -> dict[str, Any]:
     return _get_client().stock_info(symbol).model_dump()
 
 
-@app.tool()
+@_tool()
 def list_stocks(market_id: int = 1) -> list[dict[str, Any]]:
     """List all stocks available on EGX.
 
@@ -435,7 +572,7 @@ def list_stocks(market_id: int = 1) -> list[dict[str, Any]]:
     return [s.model_dump() for s in _get_client().list_stocks(market_id=market_id)]
 
 
-@app.tool()
+@_tool()
 def list_by_class(class_names: list[str]) -> list[dict[str, Any]]:
     """List EGX stocks filtered by one or more security classifications.
 
@@ -454,7 +591,7 @@ def list_by_class(class_names: list[str]) -> list[dict[str, Any]]:
     return [s.model_dump() for s in _get_client().list_by_class(*class_names)]
 
 
-@app.tool()
+@_tool()
 def list_same_day_eligible() -> list[dict[str, Any]]:
     """List all EGX stocks eligible for same-day (T0) trading.
 
@@ -469,7 +606,7 @@ def list_same_day_eligible() -> list[dict[str, Any]]:
     return [s.model_dump() for s in _get_client().list_same_day_eligible()]
 
 
-@app.tool()
+@_tool()
 def list_otc() -> list[dict[str, Any]]:
     """List all OTC-classified EGX stocks.
 
@@ -483,7 +620,7 @@ def list_otc() -> list[dict[str, Any]]:
     return [s.model_dump() for s in _get_client().list_otc()]
 
 
-@app.tool()
+@_tool()
 def historical_prices(
     symbol: str,
     period: str = "Month",
@@ -520,7 +657,7 @@ def historical_prices(
     return [c.model_dump(mode="json") for c in candles]
 
 
-@app.tool()
+@_tool()
 def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any] | None:
     """Get a single real-time price snapshot for an EGX stock via the live feed.
 
@@ -551,7 +688,7 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
     return result[0] if result else None
 
 
-@app.tool()
+@_tool()
 def streaming_orders(timeout_seconds: float = 5.0) -> dict[str, Any] | None:
     """Get a single real-time order status snapshot from the live order feed.
 
@@ -594,9 +731,11 @@ def _register_write_tools() -> None:
     never sees these tools — they are not registered at all.
     """
 
-    @app.tool()
+    @_tool()
     def buy(symbol: str, qty: int, limit: float | None = None) -> dict[str, Any]:
         """Place a buy order for an EGX-listed stock.
+
+        If this times out or fails, do not retry; call list_orders first.
 
         Implements the full 3-call order placement flow automatically:
         fetches buying power (to get profileId), validates limit price against
@@ -635,11 +774,13 @@ def _register_write_tools() -> None:
         _order_counter.reserve(safety)
         return client.buy(symbol=symbol, qty=qty, limit=limit).model_dump(mode="json")
 
-    @app.tool()
+    @_tool()
     def sell(
         symbol: str, qty: int, limit: float | None = None, settlement: str = "t2"
     ) -> dict[str, Any]:
         """Place a sell order for an EGX-listed stock.
+
+        If this times out or fails, do not retry; call list_orders first.
 
         Implements the full 3-call order placement flow automatically.
 
@@ -680,9 +821,11 @@ def _register_write_tools() -> None:
         result = client.sell(symbol=symbol, qty=qty, limit=limit, settlement=settlement)
         return result.model_dump(mode="json")
 
-    @app.tool()
+    @_tool()
     def buy_fund(fund_id: int, qty: int, price: float, is_ipo_fund: bool = False) -> dict[str, Any]:
         """Place a buy order for a mutual fund.
+
+        If this times out or fails, do not retry; call list_orders first.
 
         Funds have no market-order concept — price is always required
         (unlike buy(), which allows an omitted limit for a market order).
@@ -707,9 +850,11 @@ def _register_write_tools() -> None:
         result = client.buy_fund(fund_id=fund_id, qty=qty, price=price, is_ipo_fund=is_ipo_fund)
         return result.model_dump(mode="json")
 
-    @app.tool()
+    @_tool()
     def sell_fund(fund_id: int, qty: int, price: float) -> dict[str, Any]:
         """Place a sell (redemption) order for a mutual fund.
+
+        If this times out or fails, do not retry; call list_orders first.
 
         Safety controls apply:
         - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty * price exceeds cap
@@ -732,9 +877,11 @@ def _register_write_tools() -> None:
         result = client.sell_fund(fund_id=fund_id, qty=qty, price=price)
         return result.model_dump(mode="json")
 
-    @app.tool()
+    @_tool()
     def cancel_order(order_id: int) -> dict[str, Any]:
         """Cancel an open order.
+
+        If this times out or fails, do not retry; call list_orders first.
 
         Only open (pending/active) orders can be cancelled. Already-filled
         or expired orders cannot be cancelled.
@@ -749,9 +896,11 @@ def _register_write_tools() -> None:
         success = _get_client().cancel_order(order_id)
         return {"success": success, "order_id": order_id}
 
-    @app.tool()
+    @_tool()
     def cancel_fund_order(order_id: int) -> dict[str, Any]:
         """Cancel an open fund order.
+
+        If this times out or fails, do not retry; call list_orders first.
 
         Uses the dedicated fund cancel endpoint — separate from
         cancel_order(), which is for stocks.
@@ -766,13 +915,15 @@ def _register_write_tools() -> None:
         success = _get_client().cancel_fund_order(order_id)
         return {"success": success, "order_id": order_id}
 
-    @app.tool()
+    @_tool()
     def amend_order(
         order_id: int,
         qty: int | None = None,
         price: float | None = None,
     ) -> dict[str, Any]:
         """Amend an open order (change quantity and/or limit price).
+
+        If this times out or fails, do not retry; call list_orders first.
 
         At least one of qty or price must be provided.
 

@@ -13,11 +13,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `Client(profile_id=...)`: optional override for the trading profile ID used by orders, cancels, amends, order history and `list_orders`. When given, no lookup call is made. Not read from the environment.
 - Guides shipped with the SDK in `younit/guides/`: trading setup (enrolling your computer), good practices, rate limits, and the Younit Fair Trading Guide.
 - README: a short "Before you trade" section (platforms, enrollment, API key expiry, one `Client` per program, links to the guides).
+- MCP server: the guides are served as resources (`younit://guides/<name>`) and through a read-only `younit_guide(topic)` tool (`setup`, `good-practices`, `rate-limits`, `fair-trading`).
+- MCP server: instructions for the AI at start (real money, rate limits, no retry loops, check `list_orders` before resending an order, read the fair-trading guide first).
+- MCP server: read-only `list_orders` tool for the client's open and recent orders. Every order tool tells the AI not to retry after a timeout or failure and to call `list_orders` first.
 
 ### Changed
 - The profile ID is now looked up once and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order. In real mode it is read from buying power, with the embedded-trading balance endpoint as the fallback. In simulation mode it is read from the balance endpoint, with buying power as the fallback.
 - The `profile_id_balance_failed` warning now includes the HTTP status and the server's message (first 200 characters).
 - A rejected API key ("The API key is invalid, expired or revoked") now raises `InvalidCredentials` with a clear message: check the Trading ID (not your account or client number) and the API key, and create a new key if it expired (keys expire 7 days after creation). The token request is not sent again on that client, so the login rate limit is not used up.
+- MCP server: a rate-limited call (HTTP 429) now returns one clear tool error ("Rate limited by Younit. Wait at least 60 seconds before the next call; do not retry immediately."). The server never retries it.
+- MCP server: `account_info` masks the email address and mobile number (for example `a***@domain`, `+20******1234`); the full values are no longer sent to the AI.
 - The signer is now picked per platform from `younit/_bin/<os>-<processor>/` (Windows x64, also used on Windows on ARM; Linux x64 and ARM64; macOS Apple silicon). Only the Windows signer ships in this release. Windows behavior is unchanged.
 - On Linux and macOS, device activation runs without an administrator prompt, and the enrollment notice no longer mentions Windows there.
 - When trading is not available on a computer (no signer for the platform, signer missing, or signer not executable), the error now names the OS, processor and SDK version and asks the user to contact support@younit.io with the message. Market data and account features still work.

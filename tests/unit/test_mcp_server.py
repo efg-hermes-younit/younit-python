@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
+from younit.exceptions import RateLimited
 from younit.mcp_server import server as mcp_server
 from younit.mcp_server.safety import SafetySettings
+from younit.models.account import AccountInfo
 from younit.models.market_data import StockInfo
 from younit.models.orders import Order
 from younit.models.portfolio import FundPosition, Position
@@ -451,3 +456,178 @@ class TestAmendOrderSafetyCheck:
         }
         mock_client.get_order.assert_not_called()
         mock_client.amend_order.assert_not_called()
+
+
+GUIDES_DIR = Path(mcp_server.__file__).resolve().parents[1] / "guides"
+ORDER_TOOLS = (
+    "buy",
+    "sell",
+    "buy_fund",
+    "sell_fund",
+    "cancel_order",
+    "cancel_fund_order",
+    "amend_order",
+)
+
+
+class TestGuides:
+    def test_every_guide_is_listed_as_a_resource(self) -> None:
+        resources = asyncio.run(mcp_server.app.list_resources())
+        assert sorted(str(r.uri) for r in resources) == [
+            "younit://guides/fair-trading",
+            "younit://guides/good-practices",
+            "younit://guides/rate-limits",
+            "younit://guides/readme",
+            "younit://guides/trading-setup",
+        ]
+        assert {r.mimeType for r in resources} == {"text/markdown"}
+
+    @pytest.mark.parametrize(
+        ("name", "filename"),
+        [
+            ("readme", "README.md"),
+            ("trading-setup", "trading-setup.md"),
+            ("good-practices", "good-practices.md"),
+            ("rate-limits", "rate-limits.md"),
+            ("fair-trading", "fair-trading.md"),
+        ],
+    )
+    def test_reading_a_resource_returns_the_guide(self, name: str, filename: str) -> None:
+        [content] = asyncio.run(mcp_server.app.read_resource(f"younit://guides/{name}"))
+        assert content.content == (GUIDES_DIR / filename).read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        ("topic", "filename"),
+        [
+            ("setup", "trading-setup.md"),
+            ("good-practices", "good-practices.md"),
+            ("rate-limits", "rate-limits.md"),
+            ("fair-trading", "fair-trading.md"),
+        ],
+    )
+    def test_younit_guide_returns_each_topic(self, topic: str, filename: str) -> None:
+        expected = (GUIDES_DIR / filename).read_text(encoding="utf-8")
+        assert mcp_server.younit_guide(topic) == expected
+
+    def test_younit_guide_rejects_an_unknown_topic(self) -> None:
+        with pytest.raises(ValueError, match="Use one of: setup, good-practices"):
+            mcp_server.younit_guide("passwords")  # type: ignore[arg-type]
+
+
+class TestInstructionsAndOrderDocs:
+    def test_server_instructions_state_the_rules(self) -> None:
+        text = mcp_server.app.instructions or ""
+        assert text.startswith("Younit trades real money on the Egyptian Exchange.")
+        assert "wait at least 60 seconds" in text
+        assert "call list_orders" in text
+        assert "younit_guide('fair-trading')" in text
+
+    @pytest.mark.parametrize("name", ORDER_TOOLS)
+    def test_order_tools_say_not_to_retry(self, name: str) -> None:
+        mcp_server._register_write_tools()
+        tool = mcp_server.app._tool_manager.get_tool(name)
+        assert tool is not None
+        assert "If this times out or fails, do not retry; call list_orders first." in (
+            tool.description
+        )
+
+
+class TestListOrdersTool:
+    def setup_method(self) -> None:
+        self._orig_client = mcp_server._client
+
+    def teardown_method(self) -> None:
+        mcp_server._client = self._orig_client
+
+    def test_returns_the_rows_and_is_always_registered(self) -> None:
+        rows = [{"OrderId": 1, "Status": "Accepted"}]
+        mock_client = MagicMock()
+        mock_client.list_orders.return_value = rows
+        mcp_server._client = mock_client
+
+        mcp_server.configure_write_tools(_read_only_safety())
+        assert mcp_server.app._tool_manager.get_tool("list_orders") is not None
+        assert mcp_server.list_orders(market_id=18) == rows
+        mock_client.list_orders.assert_called_once_with(market_id=18)
+
+
+def _read_only_safety() -> SafetySettings:
+    settings = SafetySettings.__new__(SafetySettings)
+    settings.readonly = True
+    settings.max_order_value_egp = 0
+    settings.max_daily_orders = 0
+    return settings
+
+
+class TestRateLimited:
+    def setup_method(self) -> None:
+        self._orig_client = mcp_server._client
+        self._orig_safety = mcp_server._safety
+
+    def teardown_method(self) -> None:
+        mcp_server._client = self._orig_client
+        mcp_server._safety = self._orig_safety
+
+    def test_429_on_a_read_tool_is_one_clear_error(self) -> None:
+        mock_client = MagicMock()
+        mock_client.quote.side_effect = RateLimited("HTTP 429", status_code=429)
+        mcp_server._client = mock_client
+
+        with pytest.raises(ToolError) as caught:
+            asyncio.run(mcp_server.app.call_tool("quote", {"symbol": "COMI"}))
+
+        assert mcp_server.RATE_LIMITED_MESSAGE in str(caught.value)
+        assert mcp_server.RATE_LIMITED_MESSAGE == (
+            "Rate limited by Younit. Wait at least 60 seconds before the next call; "
+            "do not retry immediately."
+        )
+        assert mock_client.quote.call_count == 1
+
+    def test_429_on_an_order_tool_is_not_retried(self) -> None:
+        mock_client = MagicMock()
+        mock_client.cancel_order.side_effect = RateLimited("HTTP 429", status_code=429)
+        mcp_server._client = mock_client
+        mcp_server._register_write_tools()
+
+        with pytest.raises(ToolError, match="Rate limited by Younit"):
+            asyncio.run(mcp_server.app.call_tool("cancel_order", {"order_id": 7}))
+        assert mock_client.cancel_order.call_count == 1
+
+
+class TestAccountInfoPrivacy:
+    def setup_method(self) -> None:
+        self._orig_client = mcp_server._client
+
+    def teardown_method(self) -> None:
+        mcp_server._client = self._orig_client
+
+    @pytest.mark.parametrize(
+        ("email", "mobile", "masked_email", "masked_mobile"),
+        [
+            ("ahmed.ali@bank.test", "+201001234567", "a***@bank.test", "+20******4567"),
+            ("x@y.test", "01001234567", "x***@y.test", "01*****4567"),
+            ("not-an-email", "12345", "***", "***"),
+            (None, None, None, None),
+        ],
+    )
+    def test_email_and_mobile_are_masked(
+        self,
+        email: str | None,
+        mobile: str | None,
+        masked_email: str | None,
+        masked_mobile: str | None,
+    ) -> None:
+        mock_client = MagicMock()
+        mock_client.account_info.return_value = AccountInfo(
+            accountCode=1, name="Test", email=email, mobile=mobile
+        )
+        mcp_server._client = mock_client
+
+        result = mcp_server.account_info()
+
+        assert result["email"] == masked_email
+        assert result["mobile"] == masked_mobile
+        assert result["name"] == "Test"
+        for raw in (email, mobile):
+            if raw and len(raw) > 5:
+                assert raw not in str(result)

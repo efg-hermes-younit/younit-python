@@ -27,6 +27,8 @@ ALLOWED_HOSTS = frozenset(
         "www.contributor-covenant.org",
         "www.apache.org",
         "py.sdk.modelcontextprotocol.io",
+        # Authority of the MCP resource URIs younit://guides/<name> (not a network host).
+        "guides",
     }
 )
 ALLOWED_SUFFIXES = (".test",)
