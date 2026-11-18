@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -22,6 +24,7 @@ import structlog.testing
 
 from younit import _signer, _state
 from younit._signer import Signer
+from younit._version import __version__
 from younit.exceptions import (
     DeviceBindingError,
     DeviceNotRegistered,
@@ -237,27 +240,224 @@ class TestErrors:
 
 
 class TestUnavailable:
-    def test_non_windows_default_raises_on_first_use(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(sys, "platform", "linux")
-        signer = Signer()
-        with pytest.raises(SignerUnavailable, match="not supported yet"):
-            signer.status()
-
-    def test_missing_bundled_executable(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(_signer, "_BUNDLED_PATH", tmp_path / "_bin" / "younit-signer.exe")
-        signer = Signer()
-        with pytest.raises(SignerUnavailable, match="missing"):
-            signer.register()
-
     def test_missing_command_executable(self, tmp_path: Path) -> None:
         with pytest.raises(SignerUnavailable):
             Signer([str(tmp_path / "no-such-signer.exe")]).status()
 
+    def test_start_failure_has_support_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _blocked(*args: Any, **kwargs: Any) -> Any:
+            raise PermissionError("blocked by antivirus")
+
+        monkeypatch.setattr(_signer.subprocess, "run", _blocked)
+        path = str(tmp_path / "younit-signer.exe")
+        with pytest.raises(SignerUnavailable) as caught:
+            Signer([path]).status()
+        message = caught.value.message
+        assert message.startswith(
+            f"The Younit signer could not be started (PermissionError; path: {path}; "
+        )
+        assert "If antivirus blocked it, allow younit-signer" in message
+        _assert_support_details(message, platform.machine())
+        assert caught.value.code == "signer_start_failed"
+
+
+SIGNER_FILES = {
+    "windows-amd64": ("windows-amd64", "younit-signer.exe"),
+    "linux-amd64": ("linux-amd64", "younit-signer"),
+    "linux-arm64": ("linux-arm64", "younit-signer"),
+    "macos-arm64": ("macos-arm64", "Younit Signer.app", "Contents", "MacOS", "younit-signer"),
+}
+
+
+def _set_platform(monkeypatch: pytest.MonkeyPatch, sys_platform: str, machine: str) -> None:
+    monkeypatch.setattr(sys, "platform", sys_platform)
+    monkeypatch.setattr(_signer.platform, "machine", lambda: machine)
+
+
+def _assert_support_details(message: str, machine: str) -> None:
+    assert f"OS: {platform.system()} {platform.release()}" in message
+    assert f"processor: {machine}" in message
+    assert f"SDK {__version__}" in message
+    assert "support@younit.io" in message
+
+
+class TestBundledSigner:
+    @pytest.fixture
+    def bin_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "_bin"
+        monkeypatch.setattr(_signer, "_BIN_DIR", path)
+        return path
+
+    @pytest.fixture
+    def all_signers(self, bin_dir: Path) -> Path:
+        for parts in SIGNER_FILES.values():
+            file = bin_dir.joinpath(*parts)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"signer")
+        return bin_dir
+
+    @pytest.mark.parametrize(
+        ("sys_platform", "machine", "folder"),
+        [
+            ("win32", "AMD64", "windows-amd64"),
+            ("win32", "ARM64", "windows-amd64"),
+            ("linux", "x86_64", "linux-amd64"),
+            ("linux", "aarch64", "linux-arm64"),
+            ("darwin", "arm64", "macos-arm64"),
+        ],
+    )
+    def test_platform_resolves_to_its_folder(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        all_signers: Path,
+        sys_platform: str,
+        machine: str,
+        folder: str,
+    ) -> None:
+        _set_platform(monkeypatch, sys_platform, machine)
+        expected = all_signers.joinpath(*SIGNER_FILES[folder])
+        assert Signer()._resolve_command() == [str(expected)]
+
+    @pytest.mark.parametrize(
+        ("sys_platform", "machine"),
+        [("darwin", "x86_64"), ("linux", "armv7l"), ("win32", "x86"), ("freebsd14", "amd64")],
+    )
+    def test_unknown_platform_has_support_message(
+        self, monkeypatch: pytest.MonkeyPatch, all_signers: Path, sys_platform: str, machine: str
+    ) -> None:
+        _set_platform(monkeypatch, sys_platform, machine)
+        with pytest.raises(SignerUnavailable) as caught:
+            Signer().status()
+        message = caught.value.message
+        assert message.startswith("Trading is not supported yet on this computer (")
+        assert "Market data and account features still work." in message
+        _assert_support_details(message, machine)
+        assert caught.value.code == "unsupported_platform"
+
+    def test_missing_signer_names_the_expected_path(
+        self, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
+    ) -> None:
+        _set_platform(monkeypatch, "win32", "AMD64")
+        with pytest.raises(SignerUnavailable) as caught:
+            Signer().register()
+        message = caught.value.message
+        expected = bin_dir.joinpath(*SIGNER_FILES["windows-amd64"])
+        assert message.startswith("The Younit signer is missing from this installation")
+        assert f"expected: {expected};" in message
+        assert "Reinstall younit-sdk" in message
+        _assert_support_details(message, "AMD64")
+        assert caught.value.code == "signer_missing"
+
+    @pytest.mark.parametrize(
+        ("sys_platform", "machine"),
+        [("win32", "AMD64"), ("linux", "aarch64"), ("darwin", "arm64"), ("sunos5", "sparc")],
+    )
+    def test_command_override_wins_on_every_platform(
+        self, monkeypatch: pytest.MonkeyPatch, bin_dir: Path, sys_platform: str, machine: str
+    ) -> None:
+        _set_platform(monkeypatch, sys_platform, machine)
+        assert Signer(["my-signer", "--flag"])._resolve_command() == ["my-signer", "--flag"]
+
+    def test_executable_signer_is_not_changed(
+        self, monkeypatch: pytest.MonkeyPatch, all_signers: Path
+    ) -> None:
+        _set_platform(monkeypatch, "linux", "x86_64")
+        monkeypatch.setattr(_signer.os, "access", lambda path, mode: True)
+
+        def _no_chmod(*args: Any) -> None:
+            raise AssertionError("an executable signer must not be changed")
+
+        monkeypatch.setattr(_signer.os, "chmod", _no_chmod)
+        expected = all_signers.joinpath(*SIGNER_FILES["linux-amd64"])
+        assert Signer()._resolve_command() == [str(expected)]
+
+    def test_missing_exec_bit_is_added(
+        self, monkeypatch: pytest.MonkeyPatch, all_signers: Path
+    ) -> None:
+        _set_platform(monkeypatch, "darwin", "arm64")
+        monkeypatch.setattr(_signer.os, "access", lambda path, mode: False)
+        calls: list[tuple[Path, int]] = []
+        monkeypatch.setattr(_signer.os, "chmod", lambda path, mode: calls.append((path, mode)))
+        expected = all_signers.joinpath(*SIGNER_FILES["macos-arm64"])
+
+        assert Signer()._resolve_command() == [str(expected)]
+        assert [path for path, _ in calls] == [expected]
+        assert calls[0][1] & stat.S_IXUSR
+
+    def test_exec_bit_that_cannot_be_added_has_support_message(
+        self, monkeypatch: pytest.MonkeyPatch, all_signers: Path
+    ) -> None:
+        _set_platform(monkeypatch, "linux", "aarch64")
+        monkeypatch.setattr(_signer.os, "access", lambda path, mode: False)
+
+        def _read_only(*args: Any) -> None:
+            raise PermissionError("read-only file system")
+
+        monkeypatch.setattr(_signer.os, "chmod", _read_only)
+        with pytest.raises(SignerUnavailable) as caught:
+            Signer().status()
+        message = caught.value.message
+        assert "not executable" in message
+        assert str(all_signers.joinpath(*SIGNER_FILES["linux-arm64"])) in message
+        _assert_support_details(message, "aarch64")
+        assert caught.value.code == "signer_not_executable"
+
+
+class TestActivatePerPlatform:
+    def test_windows_uses_the_elevated_path(
+        self,
+        signer: Signer,
+        command: list[str],
+        state_tmp: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "win32")
+        seen: list[str] = []
+        monkeypatch.setattr(_signer, "_run_elevated", _fake_elevation(command, seen=seen))
+        assert signer.activate(CHALLENGE) == FAKE_SECRET
+        assert len(seen) == 1
+
+    @pytest.mark.parametrize("sys_platform", ["linux", "darwin"])
+    def test_linux_and_macos_run_without_elevation(
+        self,
+        signer: Signer,
+        command: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_runs: list[list[str]],
+        sys_platform: str,
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", sys_platform)
+
+        def _no_elevation(*args: Any) -> int:
+            raise AssertionError("Linux and macOS must not elevate")
+
+        monkeypatch.setattr(_signer, "_run_elevated", _no_elevation)
+        assert signer.activate(CHALLENGE) == FAKE_SECRET
+        assert recorded_runs == [[*command, "activate", "--challenge", CHALLENGE]]
+
+    def test_linux_activate_uses_the_activate_timeout(
+        self, signer: Signer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        seen: list[float] = []
+        real_run = subprocess.run
+
+        def _spy(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+            seen.append(kwargs["timeout"])
+            return real_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(_signer.subprocess, "run", _spy)
+        signer.activate(CHALLENGE)
+        assert seen == [_signer._ACTIVATE_TIMEOUT]
+
 
 class TestActivate:
+    @pytest.fixture(autouse=True)
+    def _windows(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "win32")
+
     def test_success_reads_and_deletes_the_file(
         self,
         signer: Signer,
@@ -368,9 +568,12 @@ class TestLogging:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         monkeypatch.setattr(_signer, "_run_elevated", _fake_elevation(command))
+        real_platform = sys.platform
         with structlog.testing.capture_logs() as logs:
             monkeypatch.setattr(_signer, "_log", structlog.get_logger("younit._signer"))
+            monkeypatch.setattr(sys, "platform", "win32")
             assert signer.activate(CHALLENGE) == FAKE_SECRET
+            monkeypatch.setattr(sys, "platform", real_platform)
             signer.sign_request("POST", "/x", b"{}")
         captured = capsys.readouterr()
         text = repr(logs) + captured.out + captured.err

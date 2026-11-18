@@ -15,8 +15,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Changed
 - The profile ID is now looked up once and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order. In real mode it is read from buying power, with the embedded-trading balance endpoint as the fallback. In simulation mode it is read from the balance endpoint, with buying power as the fallback.
 - The `profile_id_balance_failed` warning now includes the HTTP status and the server's message (first 200 characters).
+- The signer is now picked per platform from `younit/_bin/<os>-<processor>/` (Windows x64, also used on Windows on ARM; Linux x64 and ARM64; macOS Apple silicon). Only the Windows signer ships in this release. Windows behavior is unchanged.
+- On Linux and macOS, device activation runs without an administrator prompt, and the enrollment notice no longer mentions Windows there.
+- When trading is not available on a computer (no signer for the platform, signer missing, or signer not executable), the error now names the OS, processor and SDK version and asks the user to contact support@younit.io with the message. Market data and account features still work.
 
 ### Fixed
+- The signer is now included in the sdist and the wheel (it was skipped because `_bin/` is git-ignored).
 - Correction to the 0.1.1 note on `EFG_SIMULATION`: the SDK `Client(simulation=True)` works. Only the MCP AI client bridge (`examples/mcp/ai_client`) blocks simulation mode.
 
 ---

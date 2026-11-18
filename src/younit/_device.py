@@ -98,6 +98,10 @@ _ENROLLING_NOW_MESSAGE = (
     "This computer is not enrolled for trading. Enrolling now; "
     "Windows will ask for administrator permission once."
 )
+_ENROLLING_NOW_NO_PROMPT_MESSAGE = (
+    "This computer is not enrolled for trading. Enrolling now; "
+    "this runs without an administrator prompt."
+)
 _ACTIVATION_FAILED_MESSAGE = "Activation failed. Please enroll this computer again."
 _SAVE_DEFERRED_MESSAGE = (
     "Could not save device state (file in use). It will be saved on the next request."
@@ -108,6 +112,13 @@ _ACTIVATION_FAILED_CODES = ("activation_failed", "enrollment_expired")
 _ACTIVATION_CODES = (*_ACTIVATION_FAILED_CODES, "device_revoked", "device_not_enrolled")
 # Standard base64 with padding; never base64url.
 _SECRET_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def _enrolling_now_message() -> str:
+    """Only Windows shows an administrator prompt during enrollment."""
+    if sys.platform == "win32":
+        return _ENROLLING_NOW_MESSAGE
+    return _ENROLLING_NOW_NO_PROMPT_MESSAGE
 
 
 def is_order_route(method: str, path: str) -> bool:
@@ -818,7 +829,7 @@ class TradingAuth(httpx.Auth):
 
     def _authorization(self) -> str:
         if not self._binding.is_enrolled():
-            _log.info(_ENROLLING_NOW_MESSAGE)
+            _log.info(_enrolling_now_message())
             self._enroll()
         if self._single():
             return self._normal_authorization()

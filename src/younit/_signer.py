@@ -6,7 +6,10 @@ Not wired into :class:`~younit.client.Client` yet.
 from __future__ import annotations
 
 import json
+import os
+import platform
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -15,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from younit import _state
+from younit._version import __version__
 from younit.exceptions import (
     DeviceBindingError,
     DeviceNotRegistered,
@@ -28,7 +32,27 @@ from younit.logging import get_logger
 
 _log = get_logger(__name__)
 
-_BUNDLED_PATH = Path(__file__).parent / "_bin" / "younit-signer.exe"
+_BIN_DIR = Path(__file__).parent / "_bin"
+_SUPPORT_EMAIL = "support@younit.io"
+# (sys.platform, lower-case platform.machine()) -> folder under _bin.
+_PLATFORM_FOLDERS: dict[tuple[str, str], str] = {
+    ("win32", "amd64"): "windows-amd64",
+    ("win32", "x86_64"): "windows-amd64",
+    # Windows 11 on ARM runs x64 programs.
+    ("win32", "arm64"): "windows-amd64",
+    ("linux", "x86_64"): "linux-amd64",
+    ("linux", "amd64"): "linux-amd64",
+    ("linux", "aarch64"): "linux-arm64",
+    ("linux", "arm64"): "linux-arm64",
+    # The macOS app is built for Apple silicon only (not universal).
+    ("darwin", "arm64"): "macos-arm64",
+}
+_SIGNER_FILES: dict[str, Path] = {
+    "windows-amd64": Path("windows-amd64", "younit-signer.exe"),
+    "linux-amd64": Path("linux-amd64", "younit-signer"),
+    "linux-arm64": Path("linux-arm64", "younit-signer"),
+    "macos-arm64": Path("macos-arm64", "Younit Signer.app", "Contents", "MacOS", "younit-signer"),
+}
 _TIMEOUT = 15.0
 _ACTIVATE_TIMEOUT = 240.0
 _ERROR_CANCELLED = 1223
@@ -55,6 +79,51 @@ class _ElevationError(Exception):
     def __init__(self, winerror: int) -> None:
         super().__init__(f"Windows error {winerror}")
         self.winerror = winerror
+
+
+def _system_info() -> str:
+    """What the user is running, for support. Never includes credentials or file contents."""
+    return (
+        f"OS: {platform.system()} {platform.release()}, "
+        f"processor: {platform.machine()}, SDK {__version__}"
+    )
+
+
+def _bundled_path() -> Path:
+    """Return the bundled signer for this OS and processor.
+
+    Raises:
+        SignerUnavailable: No signer for this platform, the file is missing, or it is
+            not executable and cannot be made executable.
+    """
+    folder = _PLATFORM_FOLDERS.get((sys.platform, platform.machine().lower()))
+    if folder is None:
+        raise SignerUnavailable(
+            f"Trading is not supported yet on this computer ({_system_info()}). "
+            "Market data and account features still work. "
+            f"Please contact {_SUPPORT_EMAIL} and include this message.",
+            code="unsupported_platform",
+        )
+    path = _BIN_DIR / _SIGNER_FILES[folder]
+    if not path.is_file():
+        raise SignerUnavailable(
+            "The Younit signer is missing from this installation "
+            f"(expected: {path}; {_system_info()}). "
+            f"Reinstall younit-sdk, or contact {_SUPPORT_EMAIL} and include this message.",
+            code="signer_missing",
+        )
+    # Wheels built on Windows carry no Unix exec bit.
+    if sys.platform != "win32" and not os.access(path, os.X_OK):
+        try:
+            os.chmod(path, path.stat().st_mode | stat.S_IXUSR)
+        except OSError:
+            raise SignerUnavailable(
+                "The Younit signer in this installation is not executable and could not be "
+                f"fixed (path: {path}; {_system_info()}). "
+                f"Reinstall younit-sdk, or contact {_SUPPORT_EMAIL} and include this message.",
+                code="signer_not_executable",
+            ) from None
+    return path
 
 
 def _run_elevated(executable: str, parameters: str, timeout: float) -> int:
@@ -164,6 +233,15 @@ def _parse_output(stdout: bytes, exit_code: int, command: str) -> dict[str, Any]
     raise _EXIT_ERRORS.get(signer_exit, SignerError)(message, code=code, exit_code=signer_exit)
 
 
+def _activation_secret(result: dict[str, Any]) -> str:
+    secret = result.get("activation_secret")
+    if not isinstance(secret, str) or not secret:
+        raise SignerError(
+            "The signer returned no activation secret.", code="bad_output", exit_code=0
+        )
+    return secret
+
+
 class Signer:
     """Run younit-signer commands.
 
@@ -204,9 +282,16 @@ class Signer:
         return dict(headers)
 
     def activate(self, challenge: str) -> str:
-        """Run ``activate`` elevated and return the activation secret."""
+        """Run ``activate`` and return the activation secret.
+
+        Windows runs it elevated (administrator prompt). Linux and macOS run it as a
+        normal process, without a prompt.
+        """
         if not isinstance(challenge, str) or not _BASE64_RE.fullmatch(challenge):
             raise ValueError("challenge must be standard base64.")
+        if sys.platform != "win32":
+            result = self._run(["activate", "--challenge", challenge], timeout=_ACTIVATE_TIMEOUT)
+            return _activation_secret(result)
         executable, *prefix = self._resolve_command()
         out = self._new_output_path()
         parameters = subprocess.list2cmdline(prefix)
@@ -245,12 +330,7 @@ class Signer:
                         _DIFFERENT_ACCOUNT_MESSAGE, code="not_registered", exit_code=5
                     ) from None
                 raise
-            secret = result.get("activation_secret")
-            if not isinstance(secret, str) or not secret:
-                raise SignerError(
-                    "The signer returned no activation secret.", code="bad_output", exit_code=0
-                )
-            return secret
+            return _activation_secret(result)
         finally:
             out.unlink(missing_ok=True)
             self._log_run("activate", exit_code, started)
@@ -260,11 +340,7 @@ class Signer:
             if not self._command:
                 raise SignerUnavailable("The signer command is empty.")
             return list(self._command)
-        if sys.platform != "win32":
-            raise SignerUnavailable("Trading from this platform is not supported yet.")
-        if not _BUNDLED_PATH.is_file():
-            raise SignerUnavailable(f"The younit-signer executable is missing: {_BUNDLED_PATH}")
-        return [str(_BUNDLED_PATH)]
+        return [str(_bundled_path())]
 
     @staticmethod
     def _new_output_path() -> Path:
@@ -274,7 +350,9 @@ class Signer:
             if not path.exists():
                 return path
 
-    def _run(self, args: list[str], stdin: bytes = b"") -> dict[str, Any]:
+    def _run(
+        self, args: list[str], stdin: bytes = b"", timeout: float = _TIMEOUT
+    ) -> dict[str, Any]:
         command = self._resolve_command() + args
         name = args[0]
         started = time.monotonic()
@@ -283,19 +361,22 @@ class Signer:
                 command,
                 input=stdin,
                 capture_output=True,
-                timeout=_TIMEOUT,
+                timeout=timeout,
                 check=False,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
         except subprocess.TimeoutExpired:
             self._log_run(name, None, started)
             raise SignerError(
-                f"The signer did not answer {name!r} within {_TIMEOUT:g} s.", code="timeout"
+                f"The signer did not answer {name!r} within {timeout:g} s.", code="timeout"
             ) from None
         except OSError as exc:
             self._log_run(name, None, started)
             raise SignerUnavailable(
-                f"The signer could not be started ({type(exc).__name__})."
+                f"The Younit signer could not be started ({type(exc).__name__}; "
+                f"path: {command[0]}; {_system_info()}). If antivirus blocked it, allow "
+                f"younit-signer, or contact {_SUPPORT_EMAIL} and include this message.",
+                code="signer_start_failed",
             ) from None
         self._log_run(name, completed.returncode, started)
         return _parse_output(completed.stdout, completed.returncode, name)

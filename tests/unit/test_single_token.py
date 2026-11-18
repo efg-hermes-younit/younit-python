@@ -14,6 +14,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import conftest as conf
@@ -422,26 +423,36 @@ class TestActivation:
         for name in ENROLLMENT_HEADERS:
             assert name not in order.calls.last.request.headers
 
-    def test_enrolling_on_first_order_logs_administrator_text(
+    @pytest.mark.parametrize(
+        ("sys_platform", "tail"),
+        [
+            ("win32", "Windows will ask for administrator permission once."),
+            ("linux", "this runs without an administrator prompt."),
+            ("darwin", "this runs without an administrator prompt."),
+        ],
+    )
+    def test_enrolling_on_first_order_logs_platform_text(
         self,
         make_client: Callable[..., Client],
         respx_mock: respx.MockRouter,
         monkeypatch: pytest.MonkeyPatch,
+        sys_platform: str,
+        tail: str,
     ) -> None:
         respx_mock.post(ENROLL_URL).respond(200, json=EFG_SUCCESS_ANSWER)
         respx_mock.post(FUND_CANCEL_URL).respond(200, json=OK)
         client = make_client()
+        # Only the notice reads _device.sys at runtime; state paths keep the real platform.
+        monkeypatch.setattr(_device, "sys", SimpleNamespace(platform=sys_platform))
         with structlog.testing.capture_logs() as logs:
             monkeypatch.setattr(_device, "_log", structlog.get_logger("younit._device"))
             client.cancel_fund_order(789)
         notices = [e for e in logs if str(e["event"]).startswith("This computer is not enrolled")]
         assert [(e["event"], e["log_level"]) for e in notices] == [
-            (
-                "This computer is not enrolled for trading. Enrolling now; "
-                "Windows will ask for administrator permission once.",
-                "info",
-            )
+            ("This computer is not enrolled for trading. Enrolling now; " + tail, "info")
         ]
+        if sys_platform != "win32":
+            assert "Windows" not in notices[0]["event"]
 
     @pytest.mark.parametrize(
         ("output", "expected"),
