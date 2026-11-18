@@ -11,6 +11,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 - `Client(profile_id=...)`: optional override for the trading profile ID used by orders, cancels, amends, order history and `list_orders`. When given, no lookup call is made. Not read from the environment.
+- Guides shipped with the SDK in `younit/guides/`: trading setup (enrolling your computer), good practices, rate limits, and the Younit Fair Trading Guide.
 
 ### Changed
 - The profile ID is now looked up once and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order. In real mode it is read from buying power, with the embedded-trading balance endpoint as the fallback. In simulation mode it is read from the balance endpoint, with buying power as the fallback.
