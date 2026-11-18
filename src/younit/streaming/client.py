@@ -51,6 +51,7 @@ from younit.streaming.parsers import (
 
 if TYPE_CHECKING:
     from younit.config import Settings
+    from younit.paper.broker import PaperBroker
 
 _log = get_logger(__name__)
 
@@ -109,6 +110,8 @@ class StreamingClient:
         self._connected = False
         self._connect_event = threading.Event()
         self._active_subs: list[Subscription] = []
+        # Set by Client in paper mode: order updates come from the paper broker.
+        self._paper_orders: PaperBroker | None = None
 
     # ------------------------------------------------------------------
     # Connection management
@@ -361,6 +364,8 @@ class StreamingClient:
                 )
             )
         """
+        if self._paper_orders is not None:
+            return self._paper_orders.subscribe(on_update, on_error)
         account_id = client_account_id
         if account_id is None and self._profile_id_getter is not None:
             pid = self._profile_id_getter()
@@ -396,6 +401,8 @@ class StreamingClient:
         Raises:
             StreamingError: If the unsubscription fails.
         """
+        if self._paper_orders is not None and self._paper_orders.unsubscribe(subscription):
+            return
         if isinstance(subscription._ls_subscription, list):
             for child in subscription._ls_subscription:
                 self.unsubscribe(child)

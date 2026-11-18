@@ -501,6 +501,7 @@ class TestGuides:
         assert sorted(str(r.uri) for r in resources) == [
             "younit://guides/fair-trading",
             "younit://guides/good-practices",
+            "younit://guides/paper-trading",
             "younit://guides/rate-limits",
             "younit://guides/readme",
             "younit://guides/trading-setup",
@@ -515,6 +516,7 @@ class TestGuides:
             ("good-practices", "good-practices.md"),
             ("rate-limits", "rate-limits.md"),
             ("fair-trading", "fair-trading.md"),
+            ("paper-trading", "paper-trading.md"),
         ],
     )
     def test_reading_a_resource_returns_the_guide(self, name: str, filename: str) -> None:
@@ -528,6 +530,7 @@ class TestGuides:
             ("good-practices", "good-practices.md"),
             ("rate-limits", "rate-limits.md"),
             ("fair-trading", "fair-trading.md"),
+            ("paper-trading", "paper-trading.md"),
         ],
     )
     def test_younit_guide_returns_each_topic(self, topic: str, filename: str) -> None:

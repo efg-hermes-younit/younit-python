@@ -69,10 +69,13 @@ from younit.models.market_data import HistoricalCandle, Quote, StockInfo
 from younit.models.orders import FundOrderRequest, Order, OrderHistoryEntry, OrderRequest
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
 from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate, TopMover
+from younit.paper.broker import PAPER_PROFILE_ID, PaperBroker
 from younit.streaming.client import StreamingClient
 from younit.symbols import SymbolCache
 
 _log = get_logger(__name__)
+
+PAPER_TRADING_LOG_LINE = "PAPER TRADING: orders are simulated locally, no real orders are sent."
 
 # Same Africa/Cairo convention used for datetime parsing elsewhere in the SDK
 # (see models/funds.py, models/market_data.py).
@@ -144,6 +147,9 @@ class Client:
             no lookup call is made. Never read from the environment. When
             omitted, it is read from the embedded-trading balance endpoint,
             falling back to buying power, and cached for the session.
+        paper_trading: If True, orders and account data are simulated locally
+            with a paper account; market data stays live and no order is ever
+            sent. Overrides ``EFG_PAPER_TRADING``. Defaults to False.
 
     Raises:
         ConfigError: If required credentials are missing, or profile_id is
@@ -165,6 +171,7 @@ class Client:
         lazy_auth: bool = False,
         lazy_symbols: bool = False,
         profile_id: int | None = None,
+        paper_trading: bool | None = None,
         _base_url_override: str | None = None,  # internal/staging use only; not read from env
         _environment: Environment | None = None,  # internal use only; not read from env
         _signer: Signer | None = None,  # tests and internal use only; not read from env
@@ -192,6 +199,8 @@ class Client:
             kwargs["accept_language"] = accept_language
         if timeout_seconds is not None:
             kwargs["timeout_seconds"] = timeout_seconds
+        if paper_trading is not None:
+            kwargs["paper_trading"] = paper_trading
 
         try:
             self._settings = Settings(**kwargs)
@@ -211,6 +220,8 @@ class Client:
             debug=self._settings.debug,
         )
         _log.info("client_mode", mode="simulation" if self._settings.simulation else "real")
+        if self._settings.paper_trading:
+            _log.warning(PAPER_TRADING_LOG_LINE)
         if environment != PRODUCTION:
             _log.warning(
                 "non_production_environment",
@@ -229,6 +240,7 @@ class Client:
         self._symbols = SymbolCache((default_market, *self._settings.symbol_market_ids))
         self._cached_profile_id: int | None = None
         self._profile_id_override: int | None = profile_id
+        self._paper: PaperBroker | None = None
         self.streaming: StreamingClient = StreamingClient(
             settings=self._settings,
             token_getter=self._get_token_and_notify_streaming,
@@ -245,20 +257,27 @@ class Client:
             signer=self._get_signer,
         )
         self._trading = TradingSession(self._device)
-        self._http.auth = RequestAuth(
-            read_only=BearerTokenAuth(self._authorization, self._refresh_authorization),
-            trading=TradingAuth(
-                session=self._trading,
-                binding=self._device,
-                signer=self._get_signer,
-                enroll=self.enroll_device,
-                base_path=urlsplit(self._base_url).path.rstrip("/"),
-                authorization=self._authorization,
-                refresh_authorization=self._refresh_authorization,
-            ),
-            policy=_signing_policy,
-            api_base_url=self._base_url,
-        )
+        read_only_auth = BearerTokenAuth(self._authorization, self._refresh_authorization)
+        if self._settings.paper_trading:
+            # Paper mode never signs or enrolls: read-only auth only, orders stay local.
+            self._http.auth = read_only_auth
+            self._paper = PaperBroker.from_client(self)
+            self.streaming._paper_orders = self._paper
+        else:
+            self._http.auth = RequestAuth(
+                read_only=read_only_auth,
+                trading=TradingAuth(
+                    session=self._trading,
+                    binding=self._device,
+                    signer=self._get_signer,
+                    enroll=self.enroll_device,
+                    base_path=urlsplit(self._base_url).path.rstrip("/"),
+                    authorization=self._authorization,
+                    refresh_authorization=self._refresh_authorization,
+                ),
+                policy=_signing_policy,
+                api_base_url=self._base_url,
+            )
 
         if not lazy_auth:
             self._auth.authenticate()
@@ -466,6 +485,8 @@ class Client:
                 logging them and returning None. In real mode the error is raised only
                 if the balance fallback also finds no profile ID.
         """
+        if self._paper is not None:
+            return PAPER_PROFILE_ID
         if self._profile_id_override is not None:
             return self._profile_id_override
         if self._cached_profile_id is not None:
@@ -611,6 +632,35 @@ class Client:
         """
         return _security_class_snapshot.snapshot_captured_at()
 
+    # ------------------------------------------------------------------
+    # Public: paper trading
+    # ------------------------------------------------------------------
+
+    @property
+    def paper_trading(self) -> bool:
+        """True when orders and account data are simulated locally (paper trading)."""
+        return self._paper is not None
+
+    def paper_reset(self, cash: float = 500_000) -> PortfolioSummary:
+        """Erase the paper account and start again with ``cash`` EGP.
+
+        ``state.json`` is backed up with a timestamp first, and a "reset" line
+        is written to the paper history. Only available in paper trading mode.
+
+        Returns:
+            The new paper :class:`~younit.models.portfolio.PortfolioSummary`.
+
+        Raises:
+            ConfigError: If paper trading is off.
+            ValueError: If ``cash`` is not a positive number.
+        """
+        if self._paper is None:
+            raise ConfigError(
+                "paper_reset() is only available with paper trading on "
+                "(EFG_PAPER_TRADING=true or Client(paper_trading=True))."
+            )
+        return self._paper.reset(cash)
+
     def account_info(self) -> AccountInfo:
         """Fetch the client's account information.
 
@@ -641,6 +691,8 @@ class Client:
         Raises:
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.portfolio(market_id)
         return _account.get_portfolio_summary(
             self._http,
             self._base_url,
@@ -662,6 +714,8 @@ class Client:
         Raises:
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.positions(market_id)
         return _account.get_stock_positions(
             self._http,
             self._base_url,
@@ -759,6 +813,8 @@ class Client:
         Raises:
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.fund_positions(market_id)
         return _account.get_fund_positions(
             self._http,
             self._base_url,
@@ -807,6 +863,8 @@ class Client:
                 ``market_id`` is None.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.buying_power(symbol, market_id)
         resolved_market, stock_id = self._resolve(symbol, market_id)
         bp = _trading.get_buying_power(
             self._http,
@@ -1680,6 +1738,10 @@ class Client:
             APIError: HTTP error.
             httpx.TimeoutException: Timeout — check list_orders to verify if placed.
         """
+        if self._paper is not None:
+            return self._paper.place_order(
+                symbol, qty, operation, limit, expire, expire_date, confirm
+            )
         from younit.exceptions import InvalidOrder
 
         if qty <= 0:
@@ -1898,6 +1960,8 @@ class Client:
         """
         import httpx
 
+        if self._paper is not None:
+            return self._paper.list_orders(market_id)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -1985,6 +2049,8 @@ class Client:
             OrderRejected: If the cancellation is rejected.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.cancel_order(order_id)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -2041,6 +2107,8 @@ class Client:
             OrderRejected: If the amendment is rejected.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.amend_order(order_id, qty=qty, price=price)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -2076,6 +2144,8 @@ class Client:
             NotFound: If the order does not exist.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.get_order(order_id)
         return _orders.get_order(
             self._http,
             self._base_url,
@@ -2116,6 +2186,8 @@ class Client:
             InvalidOrder: If no profile_id could be resolved.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.order_history(market_id)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -2428,6 +2500,8 @@ class Client:
             APIError: On HTTP error.
             httpx.TimeoutException: Timeout — surfaces directly to the caller.
         """
+        if self._paper is not None:
+            return self._paper.place_fund_order(fund_id, qty, operation, price)
         from younit.exceptions import InvalidOrder
 
         if qty <= 0:
@@ -2503,6 +2577,8 @@ class Client:
             OrderRejected: If the amendment is rejected.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.amend_fund_order(order_id)
         return _orders.amend_fund_order(
             self._http,
             self._base_url,
@@ -2535,6 +2611,8 @@ class Client:
             OrderRejected: If the cancellation is rejected.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.cancel_order(order_id)
         return _orders.cancel_fund_order(
             self._http,
             self._base_url,

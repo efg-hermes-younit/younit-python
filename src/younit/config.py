@@ -149,6 +149,22 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- Paper trading ---
+
+    paper_trading: bool = Field(
+        default=False,
+        description=(
+            "When True, orders and account data are simulated locally with a paper "
+            "account; market data stays live and no order is ever sent. "
+            "Set EFG_PAPER_TRADING=true."
+        ),
+    )
+    paper_cash: float = Field(
+        default=500_000.0,
+        gt=0,
+        description="Starting cash in EGP for a new paper account. Set EFG_PAPER_CASH.",
+    )
+
     @field_validator("trading_id", "api_key", mode="before")
     @classmethod
     def validate_credentials(cls, value: object) -> object:

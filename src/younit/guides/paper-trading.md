@@ -1,0 +1,116 @@
+# Paper trading
+
+Paper trading lets you run your code against real market data without sending a single real order. Orders, cash and positions are simulated on your computer with a paper account. The same `Client` calls return the same models as live, so your program and the examples run unchanged when you switch it on.
+
+## Turn it on
+
+In your environment or `.env` file:
+
+```
+EFG_PAPER_TRADING=true
+EFG_PAPER_CASH=500000
+```
+
+Or in code:
+
+```python
+from younit import Client
+
+client = Client(paper_trading=True)
+print(client.paper_trading)  # True
+```
+
+At start the SDK logs: `PAPER TRADING: orders are simulated locally, no real orders are sent.`
+
+`EFG_PAPER_CASH` (default 500,000 EGP) is the starting cash of a new paper account. Paper trading still needs your `TRADING_ID` and `API_KEY` for market data. It needs no enrollment of your computer and never uses the trading signature.
+
+## What is real and what is simulated
+
+| Real (live data) | Simulated (paper account) |
+|---|---|
+| Quotes, history, stock lists, movers, the fund list | `buy`, `sell`, `buy_market`, `buy_limit`, `sell_market`, `sell_limit`, `place_order` |
+| Market status and market streaming | `amend_order`, `cancel_order` |
+| `account_info` | `buy_fund`, `sell_fund`, `place_fund_order`, `cancel_fund_order` |
+| | `portfolio`, `positions`, `position`, `positions_split`, `fund_positions`, `buying_power` |
+| | `list_orders`, `get_order`, `order_history` |
+| | `client.streaming.subscribe_orders` callbacks |
+
+As a safety net, in paper mode the SDK refuses any request to the six order endpoints before it is signed or sent (`PaperTradingGuardError`). A bug can never send a real order.
+
+Paper order IDs are negative (-1, -2, ...), so they never collide with real order IDs. Real orders cannot be changed while paper trading is on. The paper profile ID is -1.
+
+## Stock orders
+
+- **Market hours.** Orders are accepted Sunday to Thursday, 10:00 to 14:30 Cairo time. When the clock says open, the SDK confirms with the live market status (checked at most every 5 minutes) to catch holidays. "Trade at last" counts as closed. If the status cannot be read, the clock decides.
+- **Price band.** A limit price must be within today's allowed range (the quote's minimum and maximum).
+- **Cash and shares.** A buy needs enough free cash for the order value plus fees. A sell needs enough free shares. Open buy orders hold their cash and open sell orders hold their shares until they fill, are cancelled or expire.
+- **Market orders** fill at once at the last price.
+- **Limit orders** fill at once at the limit price if it is reachable (buy limit at or above the last price, sell limit at or below it). Otherwise they rest as "Open" and fill at the limit price when a later call sees the last price cross it.
+- **No partial fills.** A stock order fills completely or not at all.
+- **Settlement** (`t0`, `t1`, `t2`) is accepted and ignored.
+- **Amend and cancel** work on open paper orders only. A filled, cancelled or expired order returns a clear error.
+
+### Orders are checked only while your program runs
+
+There are no background threads. Every call that reaches the paper account (orders and the account reads above) first:
+
+1. expires orders whose session has ended,
+2. fills resting limit orders whose price was crossed (only while the market is open),
+3. executes fund orders that are due.
+
+If your program is not running, nothing is checked. A resting limit order whose price was crossed while your program was stopped does not fill at that earlier price.
+
+### DAY orders expire at the close
+
+A DAY order is marked "Expired" on the first call after the close of the day it was placed, also after a restart on a later day. A GTD limit order rests until the close on its `expire_date`, then expires the same way.
+
+## Fees
+
+Stock fees apply to buys and sells:
+
+| Order value | Fee |
+|---|---|
+| Under 2,000 EGP | 2 EGP flat |
+| 2,000 EGP or more | 15 bps: 10 bps commission + 5 bps stamp duty |
+
+The average cost of a position includes the buy fees (weighted average). Sell fees reduce the realized profit.
+
+Fund fees are separate and are 0 by default.
+
+## Fund orders
+
+Fund orders reserve cash and fill on the next trading day at the previous day's price, buying as many whole units as the reserved cash covers after fees (up to the units you asked for). The rest is released. They fill when your program next runs.
+
+- **Subscribe** (`buy_fund`): the order shows as "Pending" and reserves quantity x price plus fees. It is refused if there is not enough free cash. On the first call on a later trading day (Sunday to Thursday) it fills at the fund-list price at that moment. If the price rose so much that not even one unit fits, the order is "Rejected" and all the cash is released.
+- **Redeem** (`sell_fund`): the units are reserved at once. On the next trading day the account receives units x price minus fees.
+- **Cancel** a pending fund order with `cancel_fund_order` (or `cancel_order`); its reservation is released. Fund orders cannot be amended.
+- Fund holdings show in `fund_positions` and `positions` (market 1), valued at the latest fund-list price. Pending orders show in `list_orders`, not in positions. Reserved cash is not part of `buying_power`.
+
+## Order updates
+
+`client.streaming.subscribe_orders(on_update=...)` works in paper mode without a stream connection. Every place, fill, amend, cancel, expiry and fund result is delivered to your callback as an `OrderUpdate`, the same model as live. On subscribe, open orders are sent first as "ADD". Callbacks run in the thread that made the call; keep them short.
+
+## Reset
+
+```python
+client.paper_reset(cash=500_000)
+```
+
+This backs up `state.json` with a timestamp, starts a fresh account with the given cash and writes a "reset" line to the history. Order IDs keep counting down, so old IDs in the history stay unique.
+
+## MCP server
+
+With `EFG_PAPER_TRADING=true` the MCP server tells the AI that paper trading is on, and every order tool result includes `"paper": true`. The value cap and daily order limit still apply. With write tools enabled (`EFG_MCP_READONLY=false`) a `paper_reset` tool is available; it does nothing until it is called again with `confirm=True` after the user agreed.
+
+## Files
+
+The paper account is stored next to the SDK's device state:
+
+- Windows: `%LOCALAPPDATA%\younit\paper\<trading_id>\`
+- macOS and Linux: `~/.younit/paper/<trading_id>/`
+
+| File | Contents |
+|---|---|
+| `state.json` | Cash, positions with average cost, open orders, next order ID |
+| `history.jsonl` | One line per fill, cancel, expiry, rejection and reset (last 90 days) |
+| `state-<timestamp>.json` | Backups made by `paper_reset` |

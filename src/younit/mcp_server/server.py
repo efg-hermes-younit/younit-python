@@ -80,6 +80,14 @@ FUND_ORDER_HINT = (
     "later with list_orders or the fund order history; do not place the order again."
 )
 STREAMING_ORDERS_MAX_TIMEOUT = 30.0
+PAPER_INSTRUCTIONS = (
+    "PAPER TRADING is on: orders are simulated locally with a paper account; "
+    "no real orders are sent."
+)
+PAPER_RESET_CONFIRM_MESSAGE = (
+    "This erases the paper account (cash, positions, orders, history; a backup is kept). "
+    "Ask the user to confirm, then call again with confirm=True."
+)
 
 app = FastMCP("younit", instructions=INSTRUCTIONS)
 
@@ -87,6 +95,7 @@ app = FastMCP("younit", instructions=INSTRUCTIONS)
 _client: Client | None = None
 _safety: SafetySettings | None = None
 _startup_error: str | None = None
+_paper: bool = False
 _order_counter: DailyOrderCounter = DailyOrderCounter()
 # Funds are listed on market 1; fund orders carry no market.
 _FUND_MARKET_ID = 1
@@ -124,6 +133,13 @@ def _get_safety() -> SafetySettings:
     if _safety is None:
         raise RuntimeError("MCP server not initialised. Call main() first.")
     return _safety
+
+
+def _mark_paper(result: dict[str, Any]) -> dict[str, Any]:
+    """Add ``"paper": true`` to an order tool result in paper trading mode."""
+    if _paper:
+        result["paper"] = True
+    return result
 
 
 def _fetch_fund_prices() -> list[tuple[int | None, float | None]]:
@@ -531,12 +547,14 @@ GUIDE_FILES: dict[str, str] = {
     "good-practices": "good-practices.md",
     "rate-limits": "rate-limits.md",
     "fair-trading": "fair-trading.md",
+    "paper-trading": "paper-trading.md",
 }
 GUIDE_TOPICS: dict[str, str] = {
     "setup": "trading-setup.md",
     "good-practices": "good-practices.md",
     "rate-limits": "rate-limits.md",
     "fair-trading": "fair-trading.md",
+    "paper-trading": "paper-trading.md",
 }
 
 
@@ -566,7 +584,9 @@ _register_guide_resources()
 
 
 @_tool()
-def younit_guide(topic: Literal["setup", "good-practices", "rate-limits", "fair-trading"]) -> str:
+def younit_guide(
+    topic: Literal["setup", "good-practices", "rate-limits", "fair-trading", "paper-trading"],
+) -> str:
     """Return a Younit guide as Markdown text (read-only).
 
     Read "fair-trading" before placing orders for a strategy, and "rate-limits"
@@ -574,7 +594,8 @@ def younit_guide(topic: Literal["setup", "good-practices", "rate-limits", "fair-
 
     Args:
         topic: One of "setup" (enrolling the computer, error messages),
-            "good-practices", "rate-limits" or "fair-trading".
+            "good-practices", "rate-limits", "fair-trading", or any other
+            topic listed in this tool's input schema.
     """
     filename = GUIDE_TOPICS.get(topic)
     if filename is None:
@@ -1073,7 +1094,7 @@ def _register_write_tools() -> None:
         _order_counter.reserve(safety)
         stream_up, sent_after = _start_order_stream(client)
         result = client.buy(symbol=symbol, qty=qty, limit=limit).model_dump(mode="json")
-        return _with_live_status(result, result.get("order_id"), stream_up, sent_after)
+        return _mark_paper(_with_live_status(result, result.get("order_id"), stream_up, sent_after))
 
     @_tool()
     def sell(
@@ -1122,7 +1143,7 @@ def _register_write_tools() -> None:
         stream_up, sent_after = _start_order_stream(client)
         result = client.sell(symbol=symbol, qty=qty, limit=limit, settlement=settlement)
         dumped = result.model_dump(mode="json")
-        return _with_live_status(dumped, dumped.get("order_id"), stream_up, sent_after)
+        return _mark_paper(_with_live_status(dumped, dumped.get("order_id"), stream_up, sent_after))
 
     @_tool()
     def buy_fund(fund_id: int, qty: int, price: float, is_ipo_fund: bool = False) -> dict[str, Any]:
@@ -1152,7 +1173,7 @@ def _register_write_tools() -> None:
         _check_fund_order(fund_id, qty, price, safety)
         _order_counter.reserve(safety)
         result = client.buy_fund(fund_id=fund_id, qty=qty, price=price, is_ipo_fund=is_ipo_fund)
-        return {**result.model_dump(mode="json"), "hint": FUND_ORDER_HINT}
+        return _mark_paper({**result.model_dump(mode="json"), "hint": FUND_ORDER_HINT})
 
     @_tool()
     def sell_fund(fund_id: int, qty: int, price: float) -> dict[str, Any]:
@@ -1180,7 +1201,7 @@ def _register_write_tools() -> None:
         _check_fund_order(fund_id, qty, price, safety)
         _order_counter.reserve(safety)
         result = client.sell_fund(fund_id=fund_id, qty=qty, price=price)
-        return {**result.model_dump(mode="json"), "hint": FUND_ORDER_HINT}
+        return _mark_paper({**result.model_dump(mode="json"), "hint": FUND_ORDER_HINT})
 
     @_tool()
     def cancel_order(order_id: int) -> dict[str, Any]:
@@ -1201,8 +1222,10 @@ def _register_write_tools() -> None:
         client = _get_client()
         stream_up, sent_after = _start_order_stream(client)
         success = client.cancel_order(order_id)
-        return _with_live_status(
-            {"success": success, "order_id": order_id}, order_id, stream_up, sent_after
+        return _mark_paper(
+            _with_live_status(
+                {"success": success, "order_id": order_id}, order_id, stream_up, sent_after
+            )
         )
 
     @_tool()
@@ -1222,7 +1245,7 @@ def _register_write_tools() -> None:
             Dict with {"success": true} if the cancellation was accepted.
         """
         success = _get_client().cancel_fund_order(order_id)
-        return {"success": success, "order_id": order_id, "hint": FUND_ORDER_HINT}
+        return _mark_paper({"success": success, "order_id": order_id, "hint": FUND_ORDER_HINT})
 
     @_tool()
     def amend_order(
@@ -1253,7 +1276,9 @@ def _register_write_tools() -> None:
             Dict with {"success": true} if the amendment was accepted.
         """
         if qty is None and price is None:
-            return {"success": False, "error": "At least one of qty or price must be provided."}
+            return _mark_paper(
+                {"success": False, "error": "At least one of qty or price must be provided."}
+            )
         check_order_inputs(qty, price)
         client = _get_client()
         safety = _get_safety()
@@ -1270,9 +1295,41 @@ def _register_write_tools() -> None:
             check_order_value(effective_qty, effective_price, safety)
         stream_up, sent_after = _start_order_stream(client)
         success = client.amend_order(order_id, qty=qty, price=price)
-        return _with_live_status(
-            {"success": success, "order_id": order_id}, order_id, stream_up, sent_after
+        return _mark_paper(
+            _with_live_status(
+                {"success": success, "order_id": order_id}, order_id, stream_up, sent_after
+            )
         )
+
+
+def _register_paper_reset() -> None:
+    """Register paper_reset (paper trading mode with write tools enabled only)."""
+
+    @_tool()
+    def paper_reset(cash: float = 500000, confirm: bool = False) -> dict[str, Any] | str:
+        """Erase the PAPER trading account and start again with `cash` EGP.
+
+        Only exists while paper trading is on. Never affects a real account.
+        Without confirm=True nothing happens: ask the user to confirm first.
+
+        Args:
+            cash: Starting cash in EGP for the new paper account (default 500000).
+            confirm: Must be True to reset. Only pass True after the user confirmed.
+
+        Returns:
+            Without confirm=True: a message asking for the user's confirmation.
+            With confirm=True: the new paper balance (cash and total_balance in EGP).
+        """
+        if not confirm:
+            return PAPER_RESET_CONFIRM_MESSAGE
+        summary = _get_client().paper_reset(cash)
+        return {
+            "paper": True,
+            "reset": True,
+            "cash": summary.total_cash,
+            "total_balance": summary.total_balance,
+            "currency": summary.currency,
+        }
 
 
 _WRITE_TOOL_NAMES = (
@@ -1305,6 +1362,27 @@ def configure_write_tools(safety: SafetySettings) -> bool:
     return True
 
 
+def configure_paper(enabled: bool, write_tools: bool) -> None:
+    """Apply paper trading mode: instructions, ``"paper": true`` results, paper_reset.
+
+    Args:
+        enabled: Paper trading is on for the SDK client.
+        write_tools: Write tools are registered (EFG_MCP_READONLY=false).
+            paper_reset is registered only when both are true.
+    """
+    global _paper
+    _paper = enabled
+    app._mcp_server.instructions = (
+        f"{INSTRUCTIONS} {PAPER_INSTRUCTIONS}" if enabled else INSTRUCTIONS
+    )
+    registered = app._tool_manager.get_tool("paper_reset") is not None
+    if enabled and write_tools:
+        if not registered:
+            _register_paper_reset()
+    elif registered:
+        app.remove_tool("paper_reset")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1335,6 +1413,9 @@ directory, environment variables take precedence):
   EFG_MCP_MAX_ORDER_VALUE_EGP  integer EGP cap per order (default: 1000; 0 disables).
                                While active, market orders (no limit price) are rejected
   EFG_MCP_MAX_DAILY_ORDERS  orders per day (default: 100); resets at midnight Cairo time and on server restart
+  EFG_PAPER_TRADING            default: false. When true, orders are simulated locally with a
+                               paper account (EFG_PAPER_CASH, default 500000 EGP); no real orders
+                               are sent. The safety settings above still apply
         """,  # noqa: E501
     )
     parser.add_argument(
@@ -1376,13 +1457,18 @@ directory, environment variables take precedence):
         print(_startup_error, file=sys.stderr)
 
     # Register write tools only when not in read-only mode
-    if not configure_write_tools(_safety):
+    write_tools = configure_write_tools(_safety)
+    if not write_tools:
         print(
             "EFG MCP server running in READ-ONLY mode (default). "
             "Write tools (buy, sell, cancel, amend) are not available; "
             "set EFG_MCP_READONLY=false to enable them.",
             file=sys.stderr,
         )
+    paper = _client is not None and _client.paper_trading
+    configure_paper(paper, write_tools)
+    if paper:
+        print(PAPER_INSTRUCTIONS, file=sys.stderr)
 
     # Start the server. The shared order stream is unsubscribed and the client
     # closed when the server stops, on every path.

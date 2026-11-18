@@ -1,0 +1,764 @@
+"""Paper trading: fees, session, broker rules, funds, store, HTTP guard and Client hooks.
+
+No network: the broker gets fake market data; Client tests use respx.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, ClassVar
+from zoneinfo import ZoneInfo
+
+import conftest as conf
+import pytest
+import respx
+
+from younit import _state
+from younit.client import Client
+from younit.config import Settings
+from younit.enums import OperationType
+from younit.exceptions import ConfigError, InsufficientFunds, InvalidOrder, NotFound, OrderRejected
+from younit.http import PaperGuardClient, build_httpx_client
+from younit.models.funds import Fund
+from younit.models.market_data import Quote
+from younit.models.orders import Order, OrderHistoryEntry
+from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
+from younit.models.streaming import OrderUpdate
+from younit.paper import FeeModel, PaperTradingGuardError
+from younit.paper import session as session_module
+from younit.paper.broker import PaperBroker
+from younit.paper.funds import FundRules
+from younit.paper.session import MarketSession
+from younit.paper.store import PaperStore
+
+CAIRO = ZoneInfo("Africa/Cairo")
+# November 2026: 18 is a Wednesday, 19 Thursday, 20 Friday, 21 Saturday, 22 Sunday.
+WED, THU, FRI, SAT, SUN = 18, 19, 20, 21, 22
+FUND_ID = 7
+
+
+def at(day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 11, day, hour, minute, tzinfo=CAIRO)
+
+
+class Clock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class Ticker:
+    """Monotonic clock that moves 10 s per read, so the 2 s quote cache never hides a change."""
+
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        self.value += 10.0
+        return self.value
+
+
+class Market:
+    """Stand-in for live market data: quotes and the fund list."""
+
+    STOCKS: ClassVar[dict[str, int]] = {"COMI": 101, "HRHO": 102}
+
+    def __init__(self) -> None:
+        self.quotes = {
+            symbol: Quote(
+                stock_id=stock_id,
+                symbol=symbol,
+                name=f"{symbol} Co",
+                last=100.0,
+                min_price=90.0,
+                max_price=110.0,
+                market_id=1,
+            )
+            for symbol, stock_id in self.STOCKS.items()
+        }
+        self.funds = [Fund(fund_id=FUND_ID, name="Gold Fund", nav=24.0)]
+
+    def resolve(self, symbol: str, market_id: int | None) -> tuple[int, int]:
+        return 1, self.STOCKS[symbol.upper()]
+
+    def quote(self, symbol: str, market_id: int | None) -> Quote:
+        return self.quotes[symbol]
+
+    def list_funds(self) -> list[Fund]:
+        return self.funds
+
+    def set_last(self, symbol: str, last: float) -> None:
+        self.quotes[symbol] = self.quotes[symbol].model_copy(update={"last": last})
+
+    def set_nav(self, nav: float) -> None:
+        self.funds = [Fund(fund_id=FUND_ID, name="Gold Fund", nav=nav)]
+
+
+def make_broker(
+    root: Path,
+    clock: Clock,
+    market: Market,
+    *,
+    cash: float = 100_000.0,
+    session: MarketSession | None = None,
+    fund_rules: FundRules | None = None,
+) -> PaperBroker:
+    return PaperBroker(
+        store=PaperStore("acct", root=root),
+        initial_cash=cash,
+        resolve=market.resolve,
+        quote=market.quote,
+        list_funds=market.list_funds,
+        session=session or MarketSession(),
+        fund_rules=fund_rules,
+        clock=clock,
+        monotonic=Ticker(),
+    )
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock(at(WED, 11))
+
+
+@pytest.fixture
+def market() -> Market:
+    return Market()
+
+
+@pytest.fixture
+def broker(tmp_path: Path, clock: Clock, market: Market) -> PaperBroker:
+    return make_broker(tmp_path, clock, market)
+
+
+def _cash(broker: PaperBroker) -> float:
+    return broker.portfolio().total_cash
+
+
+def _history(root: Path) -> list[dict[str, Any]]:
+    path = root / "acct" / "history.jsonl"
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+
+
+# ---------------------------------------------------------------------------
+# Fees
+# ---------------------------------------------------------------------------
+
+
+class TestFees:
+    def test_flat_fee_under_2000(self) -> None:
+        assert FeeModel().fee(1_999.99) == 2.0
+
+    def test_15_bps_from_2000(self) -> None:
+        assert FeeModel().fee(2_000) == 3.0
+        assert FeeModel().fee(100_000) == 150.0
+
+    def test_buys_and_sells_both_pay_fees(self, broker: PaperBroker) -> None:
+        broker.place_order("COMI", 10, OperationType.BUY)  # 1,000 EGP: flat 2
+        assert _cash(broker) == 100_000 - 1_000 - 2
+        assert broker.positions()[0].average_price == pytest.approx(100.2)  # fees in avg cost
+        broker.place_order("COMI", 10, OperationType.SELL)
+        assert _cash(broker) == 100_000 - 1_002 + 998
+        assert broker.portfolio().realized_profit == pytest.approx(-4.0)
+
+    def test_large_buy_pays_15_bps(self, broker: PaperBroker) -> None:
+        broker.place_order("COMI", 100, OperationType.BUY)  # 10,000 EGP
+        assert _cash(broker) == 100_000 - 10_000 - 15
+
+
+# ---------------------------------------------------------------------------
+# Session
+# ---------------------------------------------------------------------------
+
+
+class TestSession:
+    @pytest.mark.parametrize("now", [at(WED, 9, 59), at(WED, 14, 30), at(FRI, 11), at(SAT, 11)])
+    def test_market_closed_refused(self, broker: PaperBroker, clock: Clock, now: datetime) -> None:
+        clock.now = now
+        with pytest.raises(OrderRejected, match="market is closed"):
+            broker.place_order("COMI", 1, OperationType.BUY)
+
+    def test_clock_closed_never_calls_the_stream(self) -> None:
+        calls: list[float] = []
+        session = MarketSession(lambda timeout: calls.append(timeout) or "open")
+        assert session.is_open(at(WED, 15)) is False
+        assert calls == []
+
+    @pytest.mark.parametrize("status", ["closed", "trade at last"])
+    def test_stream_closed_or_trade_at_last_is_closed(self, status: str) -> None:
+        assert MarketSession(lambda _t: status).is_open(at(WED, 11)) is False
+
+    def test_stream_status_is_cached_for_5_minutes_with_3_second_timeout(self) -> None:
+        calls: list[float] = []
+
+        def provider(timeout: float) -> str:
+            calls.append(timeout)
+            return "open"
+
+        session = MarketSession(provider)
+        assert session.is_open(at(WED, 11)) is True
+        assert session.is_open(at(WED, 11, 4)) is True
+        assert calls == [3.0]
+        session.is_open(at(WED, 11, 5))
+        assert calls == [3.0, 3.0]
+
+    def test_unavailable_status_falls_back_to_the_clock_and_logs_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            session_module._log, "warning", lambda event, **_kw: warnings.append(event)
+        )
+        session = MarketSession(lambda _t: "unreachable")
+        assert session.is_open(at(WED, 11)) is True
+        assert session.is_open(at(WED, 12)) is True
+        assert warnings == [session_module.FALLBACK_MESSAGE]
+
+
+# ---------------------------------------------------------------------------
+# Stock orders
+# ---------------------------------------------------------------------------
+
+
+class TestStockOrders:
+    def test_band_check(self, broker: PaperBroker) -> None:
+        with pytest.raises(InvalidOrder, match="exceeds the maximum"):
+            broker.place_order("COMI", 1, OperationType.BUY, limit=111.0)
+        with pytest.raises(InvalidOrder, match="below the minimum"):
+            broker.place_order("COMI", 1, OperationType.BUY, limit=89.0)
+
+    def test_insufficient_cash(self, tmp_path: Path, clock: Clock, market: Market) -> None:
+        broker = make_broker(tmp_path, clock, market, cash=1_000.0)
+        with pytest.raises(InsufficientFunds, match=r"needs 1,002\.00 EGP"):
+            broker.place_order("COMI", 10, OperationType.BUY)
+
+    def test_insufficient_shares(self, broker: PaperBroker) -> None:
+        broker.place_order("COMI", 5, OperationType.BUY)
+        with pytest.raises(InvalidOrder, match="Not enough shares"):
+            broker.place_order("COMI", 6, OperationType.SELL)
+
+    def test_market_order_fills_at_last(self, broker: PaperBroker, market: Market) -> None:
+        market.set_last("COMI", 101.5)
+        order = broker.place_order("COMI", 5, OperationType.BUY)
+        assert order.order_id == -1
+        assert order.status_text == "Filled"
+        assert order.filled_quantity == 5
+        assert order.average_price == 101.5  # type: ignore[attr-defined]
+
+    def test_confirm_false_returns_the_stub(self, broker: PaperBroker) -> None:
+        order = broker.place_order("COMI", 5, OperationType.BUY, confirm=False)
+        assert order.order_id == -1
+        assert order.status_text is None
+        assert order.is_market_price is True
+
+    def test_reachable_limit_fills_at_once_at_the_limit(self, broker: PaperBroker) -> None:
+        buy = broker.place_order("COMI", 10, OperationType.BUY, limit=101.0)
+        assert buy.status_text == "Filled"
+        assert buy.average_price == 101.0  # type: ignore[attr-defined]
+        sell = broker.place_order("COMI", 10, OperationType.SELL, limit=99.0)
+        assert sell.status_text == "Filled"
+        assert sell.average_price == 99.0  # type: ignore[attr-defined]
+
+    def test_resting_limit_fills_when_a_later_call_sees_the_price_cross(
+        self, broker: PaperBroker, market: Market
+    ) -> None:
+        order = broker.place_order("COMI", 10, OperationType.BUY, limit=99.0)
+        assert order.status_text == "Open"
+        assert broker.positions() == []
+        assert broker.buying_power("COMI").buying_power == 100_000 - 992  # cash reserved
+
+        market.set_last("COMI", 98.5)
+        [position] = broker.positions()  # any call checks resting orders first
+        assert position.quantity == 10
+        filled = broker.get_order(order.order_id or 0)
+        assert filled.status_text == "Filled"
+        assert filled.average_price == 99.0  # type: ignore[attr-defined]
+
+    def test_resting_sell_holds_its_shares(self, broker: PaperBroker) -> None:
+        broker.place_order("COMI", 10, OperationType.BUY)
+        broker.place_order("COMI", 10, OperationType.SELL, limit=105.0)
+        assert broker.positions()[0].qty_valid_for_sale == 0
+        with pytest.raises(InvalidOrder, match="Not enough shares"):
+            broker.place_order("COMI", 1, OperationType.SELL)
+
+    def test_amend_and_cancel(self, broker: PaperBroker, market: Market) -> None:
+        order_id = broker.place_order("COMI", 10, OperationType.BUY, limit=95.0).order_id or 0
+        assert broker.amend_order(order_id, qty=20, price=96.0) is True
+        amended = broker.get_order(order_id)
+        assert (amended.quantity, amended.price, amended.status_text) == (20, 96.0, "Open")
+
+        assert broker.cancel_order(order_id) is True
+        assert broker.get_order(order_id).status_text == "Cancelled"
+        with pytest.raises(InvalidOrder, match="already cancelled"):
+            broker.cancel_order(order_id)
+        assert _cash(broker) == 100_000
+
+    def test_amend_that_crosses_fills(self, broker: PaperBroker) -> None:
+        order_id = broker.place_order("COMI", 10, OperationType.BUY, limit=95.0).order_id or 0
+        broker.amend_order(order_id, price=100.0)
+        assert broker.get_order(order_id).status_text == "Filled"
+
+    def test_amend_or_cancel_errors(self, broker: PaperBroker) -> None:
+        filled = broker.place_order("COMI", 1, OperationType.BUY).order_id or 0
+        with pytest.raises(InvalidOrder, match="already filled and cannot be amended"):
+            broker.amend_order(filled, qty=2)
+        with pytest.raises(InvalidOrder, match="not found"):
+            broker.cancel_order(-99)
+        with pytest.raises(InvalidOrder, match="not a paper order"):
+            broker.cancel_order(54250949)
+        with pytest.raises(NotFound):
+            broker.get_order(-99)
+
+    def test_order_ids_are_negative_and_unique(self, broker: PaperBroker) -> None:
+        ids = [broker.place_order("COMI", 1, OperationType.BUY).order_id for _ in range(3)]
+        assert ids == [-1, -2, -3]
+
+
+# ---------------------------------------------------------------------------
+# Expiry
+# ---------------------------------------------------------------------------
+
+
+class TestExpiry:
+    def test_day_order_expires_after_the_close(
+        self, broker: PaperBroker, clock: Clock, tmp_path: Path
+    ) -> None:
+        order_id = broker.place_order("COMI", 10, OperationType.BUY, limit=95.0).order_id
+        clock.now = at(WED, 14, 29)
+        assert broker.list_orders()[0]["Status"] == "Open"
+        clock.now = at(WED, 14, 30)
+        assert broker.list_orders()[0]["Status"] == "Expired"
+        assert _cash(broker) == 100_000
+        assert [e["event"] for e in _history(tmp_path)] == ["expiry"]
+        assert _history(tmp_path)[0]["order"]["order_id"] == order_id
+
+    def test_day_order_expires_after_a_restart_on_a_later_day(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        order_id = (
+            make_broker(tmp_path, clock, market)
+            .place_order("COMI", 10, OperationType.BUY, limit=95.0)
+            .order_id
+        )
+        restarted = make_broker(tmp_path, Clock(at(THU, 9)), market)
+        assert restarted.get_order(order_id or 0).status_text == "Expired"
+        assert [r["Status"] for r in restarted.list_orders()] == ["Expired"]
+
+    def test_trade_at_last_expires_day_orders(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        status = {"value": "open"}
+        session = MarketSession(lambda _t: status["value"])
+        broker = make_broker(tmp_path, clock, market, session=session)
+        order_id = broker.place_order("COMI", 10, OperationType.BUY, limit=95.0).order_id or 0
+        status["value"] = "trade at last"
+        clock.now = at(WED, 11, 10)  # past the 5 minute status cache
+        assert broker.get_order(order_id).status_text == "Expired"
+
+    def test_gtd_order_rests_until_the_close_on_its_date(
+        self, broker: PaperBroker, clock: Clock
+    ) -> None:
+        order_id = (
+            broker.place_order(
+                "COMI", 10, OperationType.BUY, limit=95.0, expire="gtd", expire_date=at(THU, 0)
+            ).order_id
+            or 0
+        )
+        clock.now = at(THU, 11)
+        assert broker.get_order(order_id).status_text == "Open"
+        clock.now = at(THU, 14, 30)
+        assert broker.get_order(order_id).status_text == "Expired"
+
+
+# ---------------------------------------------------------------------------
+# Funds
+# ---------------------------------------------------------------------------
+
+
+class TestFunds:
+    def _subscribe(self, broker: PaperBroker, qty: int = 2, price: float = 25.0) -> int:
+        order = broker.place_fund_order(FUND_ID, qty, OperationType.BUY, price)
+        assert order.status_text == "Pending"
+        return order.order_id or 0
+
+    def test_reserves_cash_then_fills_all_units_next_day(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        order_id = self._subscribe(broker)  # 2 units x 25 = 50 reserved (fund list says 24)
+        assert broker.buying_power("COMI").buying_power == 100_000 - 50
+        assert broker.list_orders()[0]["Status"] == "Pending"
+        assert broker.fund_positions() == []
+
+        clock.now = at(THU, 9)
+        market.set_nav(25.0)
+        [holding] = broker.fund_positions()
+        assert (holding.fund_id, holding.quantity, holding.market_price) == (FUND_ID, 2, 25.0)
+        assert _cash(broker) == 100_000 - 50
+        assert broker.get_order(order_id).status_text == "Filled"
+
+    def test_price_rise_fills_fewer_units_and_releases_the_rest(
+        self, broker: PaperBroker, clock: Clock, market: Market, tmp_path: Path
+    ) -> None:
+        order_id = self._subscribe(broker)
+        clock.now = at(THU, 9)
+        market.set_nav(26.0)
+        order = broker.get_order(order_id)
+        assert (order.filled_quantity, order.status_text) == (1, "Partially Filled")
+        assert _cash(broker) == 100_000 - 26
+        assert _history(tmp_path)[-1]["released"] == 24.0
+
+    def test_price_above_reserved_cash_rejects_and_releases_everything(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        order_id = self._subscribe(broker)
+        clock.now = at(THU, 9)
+        market.set_nav(51.0)
+        order = broker.get_order(order_id)
+        assert order.status_text == "Rejected"
+        assert _cash(broker) == 100_000
+        assert broker.buying_power("COMI").buying_power == 100_000
+
+    def test_fees_reduce_units_when_tight(self) -> None:
+        assert FundRules().units_to_buy(2, 25.2, 50.5) == 2
+        assert FundRules(fee_bps=100).units_to_buy(2, 25.2, 50.5) == 1
+
+    def test_thursday_order_fills_on_sunday(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        clock.now = at(THU, 20)
+        order_id = self._subscribe(broker)
+        market.set_nav(25.0)
+        for day in (FRI, SAT):
+            clock.now = at(day, 12)
+            assert broker.get_order(order_id).status_text == "Pending"
+        clock.now = at(SUN, 8)
+        assert broker.get_order(order_id).status_text == "Filled"
+
+    def test_cancel_releases_the_cash(self, broker: PaperBroker) -> None:
+        order_id = self._subscribe(broker)
+        assert broker.cancel_order(order_id) is True
+        assert broker.buying_power("COMI").buying_power == 100_000
+        assert broker.get_order(order_id).status_text == "Cancelled"
+
+    def test_pending_order_survives_a_restart_and_fills_later(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        order_id = self._subscribe(make_broker(tmp_path, clock, market))
+        market.set_nav(25.0)
+        restarted = make_broker(tmp_path, Clock(at(SUN, 10)), market)
+        assert restarted.get_order(order_id).status_text == "Filled"
+        assert restarted.fund_positions()[0].quantity == 2
+
+    def test_redeem_pays_units_times_price_minus_fees(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        broker = make_broker(tmp_path, clock, market, fund_rules=FundRules(fee_bps=100))
+        self._subscribe(broker, qty=10, price=20.0)  # reserves 200 + 2
+        clock.now = at(THU, 9)
+        market.set_nav(20.0)
+        assert _cash(broker) == 100_000 - 202
+
+        broker.place_fund_order(FUND_ID, 10, OperationType.SELL, 30.0)
+        with pytest.raises(InvalidOrder, match="Not enough fund units"):
+            broker.place_fund_order(FUND_ID, 1, OperationType.SELL, 30.0)
+        clock.now = at(SUN, 9)
+        market.set_nav(30.0)
+        assert _cash(broker) == 100_000 - 202 + 297
+        assert broker.fund_positions() == []
+
+    def test_fund_orders_cannot_be_amended(self, broker: PaperBroker) -> None:
+        order_id = self._subscribe(broker)
+        with pytest.raises(InvalidOrder, match="Amending fund orders is not supported"):
+            broker.amend_order(order_id, qty=3)
+        with pytest.raises(InvalidOrder, match="Amending fund orders is not supported"):
+            broker.amend_fund_order(order_id)
+
+    def test_fund_holdings_show_in_positions_on_market_1(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        self._subscribe(broker)
+        clock.now = at(THU, 9)
+        market.set_nav(25.0)
+        [row] = broker.positions(1)
+        assert (row.stock_id, row.is_fund, row.quantity) == (FUND_ID, True, 2)
+        assert broker.positions(18) == []
+
+
+# ---------------------------------------------------------------------------
+# Store and reset
+# ---------------------------------------------------------------------------
+
+
+class TestStoreAndReset:
+    def test_state_survives_a_new_broker(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        make_broker(tmp_path, clock, market).place_order("COMI", 10, OperationType.BUY)
+        again = make_broker(tmp_path, clock, market, cash=1.0)
+        assert again.positions()[0].quantity == 10
+        assert again.portfolio().total_cash == 100_000 - 1_002
+
+    def test_reset_backs_up_and_starts_fresh(
+        self, broker: PaperBroker, tmp_path: Path, clock: Clock
+    ) -> None:
+        broker.place_order("COMI", 10, OperationType.BUY)
+        summary = broker.reset(5_000)
+        assert summary.total_cash == 5_000
+        assert broker.positions() == []
+        [backup] = (tmp_path / "acct").glob("state-*.json")
+        assert json.loads(backup.read_text("utf-8"))["cash"] == 100_000 - 1_002
+        assert _history(tmp_path)[-1]["event"] == "reset"
+        assert broker.place_order("COMI", 1, OperationType.BUY).order_id == -2
+
+    def test_reset_rejects_bad_cash(self, broker: PaperBroker) -> None:
+        with pytest.raises(ValueError, match="positive"):
+            broker.reset(0)
+
+    def test_history_keeps_90_days(self, tmp_path: Path, clock: Clock, market: Market) -> None:
+        folder = tmp_path / "acct"
+        folder.mkdir()
+        old = {"time": (clock.now - timedelta(days=91)).isoformat(), "event": "reset"}
+        recent = {"time": (clock.now - timedelta(days=89)).isoformat(), "event": "reset"}
+        (folder / "history.jsonl").write_text(
+            json.dumps(old) + "\n" + json.dumps(recent) + "\n", "utf-8"
+        )
+        make_broker(tmp_path, clock, market)
+        assert _history(tmp_path) == [recent]
+
+    def test_folder_name_is_cleaned(self, tmp_path: Path) -> None:
+        assert PaperStore("../evil id", root=tmp_path).directory == tmp_path / "_evil_id"
+
+
+# ---------------------------------------------------------------------------
+# HTTP guard
+# ---------------------------------------------------------------------------
+
+ORDER_REQUESTS = [
+    ("POST", "/api/v1/orders/normal"),
+    ("PATCH", "/api/v1/orders/normal/123"),
+    ("POST", "/api/v1/orders/normal/123/cancel"),
+    ("POST", "/api/v1/orders/fund"),
+    ("PATCH", "/api/v1/orders/fund/123"),
+    ("POST", "/api/v1/orders/fund/123/cancel"),
+]
+
+
+def _paper_settings(**kwargs: Any) -> Settings:
+    return Settings(trading_id=conf.FAKE_TRADING_ID, api_key=conf.FAKE_API_KEY, **kwargs)
+
+
+class TestGuard:
+    @pytest.mark.parametrize(("method", "path"), ORDER_REQUESTS)
+    @pytest.mark.parametrize("prefix", ["", "/gateway"])
+    def test_refuses_the_six_order_paths(
+        self, respx_mock: respx.MockRouter, method: str, path: str, prefix: str
+    ) -> None:
+        route = respx_mock.route().respond(200, json={})
+        http = build_httpx_client(_paper_settings(paper_trading=True))
+        with pytest.raises(PaperTradingGuardError, match="refused and not sent"):
+            http.request(method, f"{conf.FAKE_BASE_URL}{prefix}{path}", json={})
+        assert not route.called
+
+    def test_other_paths_pass(self, respx_mock: respx.MockRouter) -> None:
+        route = respx_mock.get(f"{conf.FAKE_BASE_URL}/api/v1/orders/123/info").respond(200)
+        http = build_httpx_client(_paper_settings(paper_trading=True))
+        assert http.get(f"{conf.FAKE_BASE_URL}/api/v1/orders/123/info").status_code == 200
+        assert route.called
+
+    def test_live_mode_has_no_guard(self) -> None:
+        assert not isinstance(build_httpx_client(_paper_settings()), PaperGuardClient)
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+class TestSettings:
+    def test_env_variables(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("EFG_PAPER_TRADING", "true")
+        monkeypatch.setenv("EFG_PAPER_CASH", "250000")
+        settings = _paper_settings()
+        assert (settings.paper_trading, settings.paper_cash) == (True, 250_000.0)
+
+    def test_defaults(self) -> None:
+        settings = _paper_settings()
+        assert (settings.paper_trading, settings.paper_cash) == (False, 500_000.0)
+
+
+# ---------------------------------------------------------------------------
+# Client hooks
+# ---------------------------------------------------------------------------
+
+RAW_STOCKS = [{"stockId": 101, "symbol": "COMI", "reuterCode": "COMI.CA", "marketId": 1}]
+TRADING_INFO = {
+    "data": {
+        "securityID": 101,
+        "securityName": "Commercial International Bank",
+        "price": 100.0,
+        "minPrice": 90.0,
+        "maxPrice": 110.0,
+        "marketID": 1,
+    }
+}
+
+
+class ExplodingSigner:
+    """Fails the test if paper mode ever touches the signer."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"signer.{name} used in paper mode")
+
+
+@pytest.fixture
+def state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "younit-state"
+    path.mkdir()
+    monkeypatch.setattr(_state, "state_dir", lambda: path)
+    return path
+
+
+@pytest.fixture
+def live_routes(respx_mock: respx.MockRouter) -> respx.MockRouter:
+    base = conf.FAKE_BASE_URL
+    respx_mock.post(conf.TOKEN_URL).respond(200, json=conf.CLIENT_TOKEN_RESPONSE)
+    respx_mock.get(f"{base}/api/stocks/market/1").respond(200, json=RAW_STOCKS)
+    respx_mock.get(f"{base}/api/stocks/market/18").respond(200, json=[])
+    respx_mock.get(f"{base}/api/stocks/stock-trading-info/1/101").respond(200, json=TRADING_INFO)
+    respx_mock.get(f"{base}/api/Funds/1").respond(
+        200, json={"data": [{"securityID": FUND_ID, "securityName": "Gold Fund", "price": 24.0}]}
+    )
+    return respx_mock
+
+
+def make_client(clock: Clock) -> Client:
+    client = Client(
+        trading_id=conf.FAKE_TRADING_ID,
+        api_key=conf.FAKE_API_KEY,
+        lazy_auth=True,
+        lazy_symbols=True,
+        paper_trading=True,
+        _base_url_override=conf.FAKE_BASE_URL,
+        _signer=ExplodingSigner(),  # type: ignore[arg-type]
+    )
+    broker = client._paper
+    assert broker is not None
+    broker._session = MarketSession()  # clock rules only: no market status stream in tests
+    broker._clock = clock
+    return client
+
+
+@pytest.mark.usefixtures("state_dir", "live_routes")
+class TestClientPaperMode:
+    def test_reads_return_live_models_with_paper_data(self, clock: Clock) -> None:
+        client = make_client(clock)
+        assert client.paper_trading is True
+        order = client.buy_market("COMI", 10)
+        assert isinstance(order, Order)
+        assert (order.order_id, order.status_text) == (-1, "Filled")
+
+        summary = client.portfolio()
+        assert isinstance(summary, PortfolioSummary)
+        assert summary.total_cash == 500_000 - 1_002
+
+        [position] = client.positions()
+        assert isinstance(position, Position)
+        assert (position.symbol, position.quantity, position.market_price) == ("COMI", 10, 100.0)
+        assert client.position("COMI") == position
+
+        bp = client.buying_power("COMI")
+        assert isinstance(bp, BuyingPower)
+        assert (bp.profile_id, bp.certificates_quantity_held) == (-1, 10)
+        assert client.profile_id == -1
+
+        [row] = client.list_orders()
+        assert (row["OrderId"], row["Status"], row["ExecutedQty"]) == (-1, "Filled", 10)
+        assert isinstance(client.get_order(-1), Order)
+        [entry] = client.order_history()
+        assert isinstance(entry, OrderHistoryEntry)
+        assert (entry.order_id, entry.status, entry.transaction_type) == (-1, "Filled", "Buy")
+
+        assert client.fund_positions() == []
+        client.buy_fund(FUND_ID, 2, 25.0)
+        clock.now = at(THU, 9)
+        [fund] = client.fund_positions()
+        assert isinstance(fund, FundPosition)
+        assert client.fund_position(FUND_ID) == fund
+        stocks, funds = client.positions_split()
+        assert [p.stock_id for p in stocks] == [101]
+        assert [p.stock_id for p in funds] == [FUND_ID]
+
+    def test_order_methods_never_sign_or_send(
+        self, clock: Clock, live_routes: respx.MockRouter
+    ) -> None:
+        client = make_client(clock)
+        client.buy_limit("COMI", 10, 101.0)
+        client.sell_limit("COMI", 5, 105.0)
+        resting = client.buy("COMI", 1, limit=95.0).order_id or 0
+        assert client.amend_order(resting, price=96.0) is True
+        assert client.cancel_order(resting) is True
+        client.sell_market("COMI", 5, settlement="t0")
+        fund_order = client.buy_fund(FUND_ID, 1, 24.0).order_id or 0
+        assert client.cancel_fund_order(fund_order) is True
+        with pytest.raises(InvalidOrder):
+            client.amend_fund_order(fund_order, qty=2)
+        assert not any("/api/v1/orders" in str(c.request.url) for c in live_routes.calls)
+        assert not any("/devices" in str(c.request.url) for c in live_routes.calls)
+
+    def test_guard_refuses_a_raw_order_request(self, clock: Clock) -> None:
+        client = make_client(clock)
+        with pytest.raises(PaperTradingGuardError):
+            client._http.post(f"{conf.FAKE_BASE_URL}/api/v1/orders/normal", json={})
+
+    def test_state_survives_a_new_client(self, clock: Clock) -> None:
+        make_client(clock).buy_market("COMI", 10)
+        assert make_client(clock).positions()[0].quantity == 10
+
+    def test_subscribe_orders_receives_paper_updates(self, clock: Clock) -> None:
+        client = make_client(clock)
+        received: list[OrderUpdate] = []
+        sub = client.streaming.subscribe_orders(on_update=received.append)
+        order_id = client.buy_limit("COMI", 1, 95.0).order_id or 0
+        client.cancel_order(order_id)
+        assert all(isinstance(u, OrderUpdate) for u in received)
+        assert [(u.command, u.order_number, u.status_ui) for u in received] == [
+            ("ADD", "-1", "Open"),
+            ("UPDATE", "-1", "Cancelled"),
+        ]
+        assert received[0].profile_id == -1
+        client.streaming.unsubscribe(sub)
+        client.buy_market("COMI", 1)
+        assert len(received) == 2
+        assert client.streaming._ls_client is None  # no stream connection
+
+    def test_subscribe_sends_open_orders_first(self, clock: Clock) -> None:
+        client = make_client(clock)
+        client.buy_limit("COMI", 1, 95.0)
+        received: list[OrderUpdate] = []
+        client.streaming.subscribe_orders(on_update=received.append)
+        assert [(u.command, u.status_ui) for u in received] == [("ADD", "Open")]
+
+    def test_paper_reset(self, clock: Clock, state_dir: Path) -> None:
+        client = make_client(clock)
+        client.buy_market("COMI", 10)
+        assert client.paper_reset(cash=1_000).total_cash == 1_000
+        assert client.positions() == []
+        folder = state_dir / "paper" / conf.FAKE_TRADING_ID
+        assert len(list(folder.glob("state-*.json"))) == 1
+
+
+def test_paper_reset_needs_paper_mode() -> None:
+    client = Client(
+        trading_id=conf.FAKE_TRADING_ID,
+        api_key=conf.FAKE_API_KEY,
+        lazy_auth=True,
+        lazy_symbols=True,
+        _base_url_override=conf.FAKE_BASE_URL,
+    )
+    assert client.paper_trading is False
+    with pytest.raises(ConfigError, match="only available with paper trading on"):
+        client.paper_reset()

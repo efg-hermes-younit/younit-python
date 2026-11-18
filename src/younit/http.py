@@ -9,10 +9,14 @@ Constructs a single ``httpx.Client`` per SDK Client instance with:
 
 Important: POST /orders is NEVER retried. A timeout on an order must surface
 to the caller so they can verify via list_orders whether it landed.
+
+Paper trading: when ``EFG_PAPER_TRADING`` is on, :class:`PaperGuardClient`
+refuses every request to the six order endpoints before it is signed or sent.
 """
 
 from __future__ import annotations
 
+import functools
 import re
 import time
 from collections.abc import Callable, Generator
@@ -33,6 +37,7 @@ from younit.exceptions import (
     Unauthorized,
 )
 from younit.logging import get_logger
+from younit.paper.errors import PaperTradingGuardError
 
 _log = get_logger(__name__)
 
@@ -70,6 +75,41 @@ class BearerTokenAuth(httpx.Auth):
 
 def _build_user_agent() -> str:
     return f"younit-python/{__version__} (+https://github.com/efg-hermes-younit/younit-python-sdk)"
+
+
+PAPER_GUARD_MESSAGE = (
+    "Paper trading is on: a request to the order endpoint {path} was refused and not sent. "
+    "Paper orders are simulated locally."
+)
+
+
+@functools.cache
+def _order_path_patterns() -> tuple[re.Pattern[str], ...]:
+    # Imported here: younit._device imports this module.
+    from younit._device import ORDER_ROUTES
+
+    return tuple(
+        re.compile(re.sub(r"\\\{[^}]+\\\}", "[^/]+", re.escape(template)) + r"/?\Z", re.I)
+        for _method, template in ORDER_ROUTES
+    )
+
+
+def is_order_path(path: str) -> bool:
+    """True if ``path`` ends with one of the six order endpoints (any method)."""
+    return any(pattern.search(path) for pattern in _order_path_patterns())
+
+
+class PaperGuardClient(httpx.Client):
+    """``httpx.Client`` used in paper mode: refuses the six order endpoints.
+
+    The check runs in :meth:`send`, before authentication and request
+    signing, so a refused request never reaches the signer or the network.
+    """
+
+    def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:  # noqa: ANN401
+        if is_order_path(request.url.path):
+            raise PaperTradingGuardError(PAPER_GUARD_MESSAGE.format(path=request.url.path))
+        return super().send(request, **kwargs)
 
 
 def build_default_headers(settings: Settings) -> dict[str, str]:
@@ -119,7 +159,8 @@ def build_httpx_client(settings: Settings) -> httpx.Client:
         settings: The active SDK configuration.
 
     Returns:
-        A configured ``httpx.Client`` instance.
+        A configured ``httpx.Client`` instance (a :class:`PaperGuardClient`
+        when paper trading is on).
         Callers are responsible for closing it (``client.close()``).
     """
     timeout = httpx.Timeout(
@@ -129,7 +170,8 @@ def build_httpx_client(settings: Settings) -> httpx.Client:
         pool=10.0,
     )
 
-    return httpx.Client(
+    client_class = PaperGuardClient if settings.paper_trading else httpx.Client
+    return client_class(
         timeout=timeout,
         follow_redirects=True,
         # Cookies are enabled by default in httpx.Client
