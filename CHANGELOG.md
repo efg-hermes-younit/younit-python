@@ -13,7 +13,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `Client(profile_id=...)`: optional override for the trading profile ID used by orders, cancels, amends, order history and `list_orders`. When given, no lookup call is made. Not read from the environment.
 
 ### Changed
-- The profile ID is now read from the embedded-trading balance endpoint, with buying power as the fallback, and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order.
+- The profile ID is now looked up once and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order. In real mode it is read from buying power, with the embedded-trading balance endpoint as the fallback. In simulation mode it is read from the balance endpoint, with buying power as the fallback.
+- The `profile_id_balance_failed` warning now includes the HTTP status and the server's message (first 200 characters).
+
+### Fixed
+- Correction to the 0.1.1 note on `EFG_SIMULATION`: the SDK `Client(simulation=True)` works. Only the MCP AI client bridge (`examples/mcp/ai_client`) blocks simulation mode.
 
 ---
 
