@@ -454,12 +454,17 @@ class Client:
             self._symbols.load(raw, market_id=mid)
 
     def _get_profile_id(self, stock_id: int | None = None, *, strict: bool = False) -> int | None:
-        """Return the profileId: override, cache, balance endpoint, then buying power.
+        """Return the profileId: override, cache, then a lookup that depends on the mode.
+
+        Real mode asks buying power first and the balance endpoint as fallback (balance
+        fails intermittently on production). Simulation mode asks balance first, since
+        buying power is blocked there.
 
         Args:
             stock_id: Stock to look up with; defaults to the first cached symbol.
             strict: Let buying-power errors propagate (order placement) instead of
-                logging them and returning None.
+                logging them and returning None. In real mode the error is raised only
+                if the balance fallback also finds no profile ID.
         """
         if self._profile_id_override is not None:
             return self._profile_id_override
@@ -476,9 +481,22 @@ class Client:
                 return None
             _, stock_id = self._symbols.resolve(symbols[0], default_market)
 
-        profile_id = self._balance_profile_id(stock_id)
-        if profile_id is None:
-            profile_id = self._buying_power_profile_id(stock_id, strict=strict)
+        if self._settings.simulation:
+            profile_id = self._balance_profile_id(stock_id)
+            if profile_id is None:
+                profile_id = self._buying_power_profile_id(stock_id, strict=strict)
+        else:
+            buying_power_error: Exception | None = None
+            try:
+                profile_id = self._buying_power_profile_id(stock_id, strict=True)
+            except Exception as exc:
+                _log.warning("profile_id_fetch_failed", exc_info=True)
+                buying_power_error = exc
+                profile_id = None
+            if profile_id is None:
+                profile_id = self._balance_profile_id(stock_id)
+            if profile_id is None and strict and buying_power_error is not None:
+                raise buying_power_error
         if profile_id is not None:
             self._cached_profile_id = profile_id
         return profile_id

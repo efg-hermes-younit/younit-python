@@ -115,11 +115,14 @@ def make_client(signer: SigningFake, respx_mock: respx.MockRouter, token_route: 
     respx_mock.get(f"{API}/api/stocks/market/18").respond(200, json=[])
 
     def _make(
-        profile_id: int | None = None, policy: SigningPolicy = SigningPolicy.ORDERS_ONLY
+        profile_id: int | None = None,
+        policy: SigningPolicy = SigningPolicy.ORDERS_ONLY,
+        simulation: bool = False,
     ) -> Client:
         c = Client(
             trading_id=conf.FAKE_TRADING_ID,
             api_key=conf.FAKE_API_KEY,
+            simulation=simulation,
             lazy_auth=True,
             lazy_symbols=True,
             profile_id=profile_id,
@@ -982,13 +985,15 @@ class TestProfileId:
             ),
         }
 
+    @pytest.mark.parametrize("simulation", [False, True], ids=["real", "simulation"])
     def test_override_wins_without_any_http_call(
         self,
         make_client: Callable[..., Client],
         respx_mock: respx.MockRouter,
         lookups: dict[str, respx.Route],
+        simulation: bool,
     ) -> None:
-        client = make_client(profile_id=777)
+        client = make_client(profile_id=777, simulation=simulation)
         assert client.profile_id == 777
         assert not respx_mock.calls
 
@@ -1012,7 +1017,7 @@ class TestProfileId:
         with pytest.raises(ConfigError, match="profile_id must be a positive integer"):
             make_client(profile_id=bad)
 
-    def test_balance_is_used_next_with_the_normal_token_unsigned(
+    def test_real_mode_uses_buying_power_and_never_calls_balance(
         self,
         make_client: Callable[..., Client],
         respx_mock: respx.MockRouter,
@@ -1020,7 +1025,46 @@ class TestProfileId:
     ) -> None:
         order = respx_mock.post(ORDER_URL).respond(200, json=PLACED)
 
-        assert make_client().buy("COMI", 1, confirm=False).order_id == 1001
+        make_client().buy("COMI", 1, confirm=False)
+
+        assert json.loads(order.calls.last.request.content)["profileID"] == 5151
+        assert lookups["buying_power"].call_count == 1
+        assert lookups["balance"].call_count == 0
+
+    @pytest.mark.parametrize(
+        "buying_power",
+        [
+            httpx.Response(500, json={"data": {}, "messages": ["boom"]}),
+            httpx.Response(200, json={"data": {"rawValue": 1000.0}}),
+            httpx.ConnectError("down"),
+        ],
+        ids=["500", "no-profile-id", "network-error"],
+    )
+    def test_real_mode_falls_back_to_balance_when_buying_power_fails(
+        self,
+        make_client: Callable[..., Client],
+        respx_mock: respx.MockRouter,
+        lookups: dict[str, respx.Route],
+        buying_power: httpx.Response | Exception,
+    ) -> None:
+        lookups["buying_power"].mock(side_effect=[buying_power])
+        order = respx_mock.post(ORDER_URL).respond(200, json=PLACED)
+
+        make_client().buy("COMI", 1, confirm=False)
+
+        assert json.loads(order.calls.last.request.content)["profileID"] == 4242
+        assert lookups["buying_power"].call_count == 1
+        assert lookups["balance"].call_count == 1
+
+    def test_simulation_uses_balance_first_with_the_normal_token_unsigned(
+        self,
+        make_client: Callable[..., Client],
+        respx_mock: respx.MockRouter,
+        lookups: dict[str, respx.Route],
+    ) -> None:
+        order = respx_mock.post(ORDER_URL).respond(200, json=PLACED)
+
+        assert make_client(simulation=True).buy("COMI", 1, confirm=False).order_id == 1001
 
         assert json.loads(order.calls.last.request.content)["profileID"] == 4242
         balance = lookups["balance"].calls.last.request
@@ -1034,7 +1078,7 @@ class TestProfileId:
         self, make_client: Callable[..., Client], respx_mock: respx.MockRouter, key: str
     ) -> None:
         respx_mock.get(BALANCE_URL).respond(200, json={"data": {key: 4242}})
-        assert make_client().profile_id == 4242
+        assert make_client(simulation=True).profile_id == 4242
 
     @pytest.mark.parametrize(
         "balance",
@@ -1048,7 +1092,7 @@ class TestProfileId:
         ],
         ids=["404", "500", "no-profile-id", "null-profile-id", "not-json", "network-error"],
     )
-    def test_falls_back_to_buying_power_when_balance_fails(
+    def test_simulation_falls_back_to_buying_power_when_balance_fails(
         self,
         make_client: Callable[..., Client],
         respx_mock: respx.MockRouter,
@@ -1058,9 +1102,10 @@ class TestProfileId:
         lookups["balance"].mock(side_effect=[balance])
         order = respx_mock.post(ORDER_URL).respond(200, json=PLACED)
 
-        make_client().buy("COMI", 1, confirm=False)
+        make_client(simulation=True).buy("COMI", 1, confirm=False)
 
         assert json.loads(order.calls.last.request.content)["profileID"] == 5151
+        assert lookups["balance"].call_count == 1
         assert lookups["buying_power"].call_count == 1
 
     @pytest.mark.parametrize(
@@ -1085,7 +1130,7 @@ class TestProfileId:
     ) -> None:
         lookups["balance"].mock(side_effect=[balance])
         respx_mock.post(ORDER_URL).respond(200, json=PLACED)
-        client = make_client()
+        client = make_client(simulation=True)
 
         with structlog.testing.capture_logs() as logs:
             monkeypatch.setattr("younit.client._log", structlog.get_logger("younit.client"))
@@ -1098,37 +1143,53 @@ class TestProfileId:
         assert NORMAL_TOKENS[0] not in str(warning)
         assert lookups["buying_power"].call_count == 1
 
-    def test_buying_power_error_still_surfaces_on_buy(
+    @pytest.mark.parametrize("simulation", [False, True], ids=["real", "simulation"])
+    def test_buying_power_error_surfaces_on_buy_when_both_lookups_fail(
         self,
         make_client: Callable[..., Client],
         respx_mock: respx.MockRouter,
         lookups: dict[str, respx.Route],
+        simulation: bool,
     ) -> None:
         lookups["balance"].respond(404)
         lookups["buying_power"].respond(500)
         order = respx_mock.post(ORDER_URL).respond(200, json=PLACED)
         with pytest.raises(ServerError):
-            make_client().buy("COMI", 1, confirm=False)
+            make_client(simulation=simulation).buy("COMI", 1, confirm=False)
         assert order.call_count == 0
+        assert lookups["balance"].call_count == 1
+        assert lookups["buying_power"].call_count == 1
 
+    @pytest.mark.parametrize(
+        ("simulation", "used", "unused", "expected"),
+        [(False, "buying_power", "balance", 5151), (True, "balance", "buying_power", 4242)],
+        ids=["real", "simulation"],
+    )
     def test_cache_is_used_on_the_second_order(
         self,
         make_client: Callable[..., Client],
         respx_mock: respx.MockRouter,
         lookups: dict[str, respx.Route],
+        simulation: bool,
+        used: str,
+        unused: str,
+        expected: int,
     ) -> None:
         order = respx_mock.post(ORDER_URL).respond(200, json=PLACED)
         cancel = respx_mock.post(f"{API}/api/v1/orders/normal/123/cancel").respond(200, json=OK)
-        client = make_client()
+        client = make_client(simulation=simulation)
 
         client.buy("COMI", 1, confirm=False)
         client.sell("COMI", 1, confirm=False)
         client.cancel_order(123)
 
-        assert lookups["balance"].call_count == 1
-        assert lookups["buying_power"].call_count == 0
-        assert [json.loads(c.request.content)["profileID"] for c in order.calls] == [4242, 4242]
-        assert json.loads(cancel.calls.last.request.content) == {"profileId": 4242}
+        assert lookups[used].call_count == 1
+        assert lookups[unused].call_count == 0
+        assert [json.loads(c.request.content)["profileID"] for c in order.calls] == [
+            expected,
+            expected,
+        ]
+        assert json.loads(cancel.calls.last.request.content) == {"profileId": expected}
 
     def test_balance_is_never_signed_even_under_all_policy(self) -> None:
         path = "/core-services/embedded-trading/balance/101"
