@@ -47,6 +47,14 @@ uv sync
 
 > `uv sync --extra X` replaces your environment with exactly what's named — it does not add to what's already installed. Always combine extras you want in one command (as above), or you'll silently lose previously-installed ones.
 
+## Before you trade
+
+- Trading works on Windows computers with a TPM 2.0 chip; Linux and Mac support is coming. Market data works everywhere.
+- Your first order enrolls the computer, with one Windows administrator prompt.
+- API keys expire 7 days after you create them.
+- Keep one `Client` open in your program; do not create a `Client` inside a loop.
+- Guides: [trading setup](src/younit/guides/trading-setup.md), [good practices](src/younit/guides/good-practices.md), [rate limits](src/younit/guides/rate-limits.md), [Younit Fair Trading Guide](src/younit/guides/fair-trading.md).
+
 ## Credentials
 
 Set your credentials as environment variables, or put them in a `.env` file in your working directory (never commit it). If you cloned the repository, copy the template first:

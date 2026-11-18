@@ -20,6 +20,12 @@ from younit.logging import get_logger
 
 _log = get_logger(__name__)
 _REFRESH_BUFFER_SECONDS = 300
+_INVALID_KEY_SERVER_TEXT = "the api key is invalid, expired or revoked"
+_INVALID_KEY_MESSAGE = (
+    "The API key is invalid, expired or revoked. Check the Trading ID (not your account "
+    "or client number) and the API key from the Younit API Key page. Keys expire 7 days "
+    "after you create them; create a new one if needed."
+)
 
 
 @runtime_checkable
@@ -111,6 +117,8 @@ class IdentityProvider:
         self._store = store or InMemoryTokenStore()
         self._token_url = token_url
         self._token: _TokenRecord | None = None
+        # Set once the server rejects the API key; the key cannot become valid again.
+        self._key_rejected = False
 
     def authenticate(self) -> None:
         """Authenticate using TRADING_ID and API_KEY."""
@@ -198,6 +206,9 @@ class IdentityProvider:
         )
 
     def _fetch_token(self) -> None:
+        if self._key_rejected:
+            # Never ask again: every retry only uses up the login rate limit.
+            raise InvalidCredentials(_INVALID_KEY_MESSAGE, status_code=400)
         _log.info("fetching_token")
         try:
             response = self._http.post(
@@ -213,10 +224,13 @@ class IdentityProvider:
         except httpx.HTTPError as exc:
             raise AuthError(f"Failed to reach token endpoint ({type(exc).__name__}).") from None
         if not response.is_success:
+            message = self._response_message(response)
+            if response.status_code == 400 and _INVALID_KEY_SERVER_TEXT in message.lower():
+                self._key_rejected = True
+                raise InvalidCredentials(_INVALID_KEY_MESSAGE, status_code=400)
             error_type = InvalidCredentials if response.status_code == 401 else AuthError
             raise error_type(
-                f"Token request failed with HTTP {response.status_code}: "
-                f"{self._response_message(response)}",
+                f"Token request failed with HTTP {response.status_code}: {message}",
                 status_code=response.status_code,
             )
         token = _parse_token_response(response)

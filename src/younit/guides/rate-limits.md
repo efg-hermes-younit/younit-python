@@ -88,7 +88,7 @@ The SDK downloads the full stock list once when a `Client` starts and keeps it. 
 ## When you get blocked (HTTP 429)
 
 1. **Stop sending** to that group. Every request during the block is refused and does not shorten it.
-2. **Wait.** If the reply has a `Retry-After` header, wait that many seconds. If not, wait 60 seconds.
+2. **Wait 60 seconds.** The block always lasts 60 seconds.
 3. **Then fix the cause.** A block almost always means a loop that runs too often, or a `Client` created inside a loop.
 
 Do not retry immediately in a loop. Instant retries keep the block going.

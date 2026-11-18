@@ -79,6 +79,36 @@ class TestIdentityProvider:
             provider.authenticate()
         assert route.call_count == 1
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"messages": ["The API key is invalid, expired or revoked"]},
+            {"message": "The API key is invalid, expired or revoked."},
+        ],
+        ids=["messages-list", "message-field"],
+    )
+    def test_invalid_key_has_clear_message_and_one_token_request(
+        self, respx_mock, mock_http, settings, body
+    ):
+        route = respx_mock.post(conf.TOKEN_URL).respond(400, json=body)
+        provider = IdentityProvider(settings, mock_http)
+        expected = (
+            "The API key is invalid, expired or revoked. Check the Trading ID (not your "
+            "account or client number) and the API key from the Younit API Key page. Keys "
+            "expire 7 days after you create them; create a new one if needed."
+        )
+
+        with pytest.raises(InvalidCredentials) as caught:
+            provider.authenticate()
+        assert caught.value.message == expected
+        assert caught.value.status_code == 400
+        assert isinstance(caught.value, AuthError)
+
+        for later_call in (provider.get_token, provider.handle_401, provider.authenticate):
+            with pytest.raises(InvalidCredentials, match="invalid, expired or revoked"):
+                later_call()
+        assert route.call_count == 1
+
     def test_error_redacts_echoed_credentials_and_tokens(self, respx_mock, mock_http, settings):
         respx_mock.post(conf.TOKEN_URL).respond(
             401,

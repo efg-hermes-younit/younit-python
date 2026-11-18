@@ -27,7 +27,7 @@ If you prefer to enroll before trading, call it yourself:
 from younit import Client
 
 with Client() as client:
-    client.enroll_device()          # shows the administrator prompt once
+    client.enroll_device()  # shows the administrator prompt once
     print(client.device_status())
 ```
 

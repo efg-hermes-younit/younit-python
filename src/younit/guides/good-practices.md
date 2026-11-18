@@ -9,7 +9,7 @@ Creating a `Client` does real work: it logs in and downloads the full stock list
 ```python
 from younit import Client
 
-with Client() as client:          # once, at the start
+with Client() as client:  # once, at the start
     for symbol in ["COMI", "ABUK", "HRHO"]:
         print(symbol, client.quote(symbol).last)
 ```
@@ -40,6 +40,7 @@ Asking for a quote in a tight loop uses your read limit (200 per minute) quickly
 def on_update(update):
     print(f"{update.symbol}: {update.last:.2f} EGP")
 
+
 with Client() as client:
     client.streaming.subscribe_quote("COMI", on_update=on_update)
     input("Streaming. Press Enter to stop.\n")
@@ -60,7 +61,7 @@ import time
 
 for order in planned_orders:
     client.buy_limit(order.symbol, order.qty, order.price)
-    time.sleep(3)   # about 20 per minute at most
+    time.sleep(3)  # about 20 per minute at most
 ```
 
 If your strategy needs more than 20 orders a minute, it is probably placing and cancelling too often. See the [fair trading guide](fair-trading.md): a high cancel rate can also look like market manipulation.
