@@ -80,6 +80,8 @@ PAPER_TRADING_LOG_LINE = "PAPER TRADING: orders are simulated locally, no real o
 # Same Africa/Cairo convention used for datetime parsing elsewhere in the SDK
 # (see models/funds.py, models/market_data.py).
 _CAIRO_TZ = ZoneInfo("Africa/Cairo")
+# Order.status_text when the order was accepted but its status could not be read.
+_CONFIRM_FAILED_STATUS = "Placed; status unknown, check list_orders"
 
 # sell()'s friendly `settlement` string -> OperationType, mirroring the
 # `expire` string convention. "t0" and "same_day" are aliases for the same
@@ -119,6 +121,52 @@ def _parse_next_working_day(message: str) -> datetime | None:
         except ValueError:
             continue
     return None
+
+
+def _check_order_inputs(
+    qty: object,
+    price: object = None,
+    expire: object = "day",
+    *,
+    price_required: bool = False,
+    amend: bool = False,
+) -> str:
+    """Validate order inputs before any request, raising InvalidOrder (never pydantic).
+
+    Args:
+        qty: Quantity; must be an int (not bool) above 0. None is allowed only for amends.
+        price: Price in EGP; when given it must be a finite number above 0.
+        expire: ``"day"`` or ``"gtd"``, in any letter case.
+        price_required: True for fund orders, which have no market price.
+        amend: True for amends: qty and price are optional but one is required.
+
+    Returns:
+        ``expire`` normalized to ``"day"`` or ``"gtd"``.
+    """
+    import math
+
+    from younit.exceptions import InvalidOrder
+
+    if amend and qty is None and price is None:
+        raise InvalidOrder("Amend needs a new qty or a new price (or both).")
+    if not (amend and qty is None) and (
+        isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0
+    ):
+        raise InvalidOrder(f"qty must be a positive integer, got {qty!r}")
+    if price is None:
+        if price_required:
+            raise InvalidOrder("price is required.")
+    elif (
+        isinstance(price, bool)
+        or not isinstance(price, (int, float))
+        or not math.isfinite(price)
+        or price <= 0
+    ):
+        raise InvalidOrder(f"price must be a positive number, got {price!r}")
+    normalized = expire.strip().lower() if isinstance(expire, str) else None
+    if not amend and normalized not in ("day", "gtd"):
+        raise InvalidOrder(f"expire must be 'day' or 'gtd', got {expire!r}")
+    return normalized or "day"
 
 
 class Client:
@@ -891,6 +939,10 @@ class Client:
         Fetches live trading parameters including last price, min/max allowed
         order prices, intraday flag, and T+1 settlement flag.
 
+        During market hours the REST snapshot can still show the previous
+        close as the price. For live prices use streaming
+        (``client.streaming.subscribe_quote``).
+
         Args:
             symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
             market_id: Market to resolve the ticker in. If None, the ticker's
@@ -1171,13 +1223,25 @@ class Client:
         date_from: str | None = None,
         date_to: str | None = None,
     ) -> list[HistoricalCandle]:
-        """Get historical OHLCV price data for a stock.
+        """Get historical OHLCV candles for a stock.
 
-        Calls ``GET /api/charts/GetChartingHistoricalDataFeed``.
+        Calls ``GET /api/charts/GetChartingHistoricalDataFeed``. Values are passed
+        through as the feed returns them.
+
+        Notes on the feed:
+            - ``period`` is the candle size (one candle per day, week, month or
+              year), not a look-back window. Use ``date_from``/``date_to`` to
+              choose the range.
+            - ``open`` is usually the previous candle's close, not the first
+              trade of the period, so it can lie outside that candle's
+              ``high``/``low``.
+            - ``close`` is the last trade price of the period.
+            - Today's daily candle appears in the feed on the next trading day.
+              For today's prices use :meth:`quote` or live streaming.
 
         Args:
             symbol: EGX ticker symbol (e.g. ``"COMI"``)
-            period: Look-back window. One of :class:`~younit.enums.ChartPeriod`
+            period: Candle size. One of :class:`~younit.enums.ChartPeriod`
                 (``Day``, ``Week``, ``Month``, ``Year``). Defaults to ``Month``.
             date_from: Start date in ``YYYY-MM-DD`` format (e.g. ``"2026-06-05"``).
             date_to: End date in ``YYYY-MM-DD`` format (e.g. ``"2026-06-30"``).
@@ -1741,14 +1805,13 @@ class Client:
             APIError: HTTP error.
             httpx.TimeoutException: Timeout — check list_orders to verify if placed.
         """
+        expire = _check_order_inputs(qty, limit, expire)
         if self._paper is not None:
             return self._paper.place_order(
                 symbol, qty, operation, limit, expire, expire_date, confirm
             )
         from younit.exceptions import InvalidOrder
 
-        if qty <= 0:
-            raise InvalidOrder(f"qty must be a positive integer, got {qty}")
         # Market orders (limit=None) auto-supply expire_date below regardless
         # of `expire`, so this validation only applies to limit orders.
         if expire == "gtd" and expire_date is None and limit is not None:
@@ -1904,12 +1967,18 @@ class Client:
         # the same account. So calling it unconditionally here (rather than
         # only as a failure fallback) is cheap, unlike order_history() would
         # have been.
-        from younit.exceptions import APIError
+        # The order is already accepted here: nothing below may raise.
+        from younit.exceptions import EFGError
 
         try:
             orders = self.list_orders(profile_id=profile_id)
-        except APIError as exc:
-            _log.warning("order_confirmation_list_orders_failed", order_id=order_id, error=str(exc))
+        except (EFGError, httpx.HTTPError) as exc:
+            _log.warning(
+                "order_confirmation_list_orders_failed",
+                order_id=order_id,
+                error=type(exc).__name__,
+            )
+            stub.status_text = _CONFIRM_FAILED_STATUS
             return stub
 
         for row in orders:
@@ -2110,6 +2179,7 @@ class Client:
             OrderRejected: If the amendment is rejected.
             APIError: On HTTP error.
         """
+        _check_order_inputs(qty, price, amend=True)
         if self._paper is not None:
             return self._paper.amend_order(order_id, qty=qty, price=price)
         if profile_id is None:
@@ -2135,13 +2205,18 @@ class Client:
         )
 
     def get_order(self, order_id: int) -> Order:
-        """Get the current status of an order.
+        """Get an order's details (quantity, price, expiry).
+
+        The response has no order status: ``status`` is always None. It can
+        also fail for orders that are already closed (filled, cancelled or
+        expired). For an order's status use :meth:`list_orders` or the
+        ActiveOrders stream (``client.streaming.subscribe_orders``).
 
         Args:
             order_id: The numeric order identifier.
 
         Returns:
-            :class:`~younit.models.orders.Order`.
+            :class:`~younit.models.orders.Order` (without status).
 
         Raises:
             NotFound: If the order does not exist.
@@ -2503,12 +2578,10 @@ class Client:
             APIError: On HTTP error.
             httpx.TimeoutException: Timeout — surfaces directly to the caller.
         """
+        expire = _check_order_inputs(qty, price, expire, price_required=True)
         if self._paper is not None:
             return self._paper.place_fund_order(fund_id, qty, operation, price)
         from younit.exceptions import InvalidOrder
-
-        if qty <= 0:
-            raise InvalidOrder(f"qty must be a positive integer, got {qty}")
 
         if profile_id is None:
             profile_id = self.profile_id
@@ -2580,6 +2653,7 @@ class Client:
             OrderRejected: If the amendment is rejected.
             APIError: On HTTP error.
         """
+        _check_order_inputs(qty, price, amend=True)
         if self._paper is not None:
             return self._paper.amend_fund_order(order_id)
         return _orders.amend_fund_order(

@@ -123,8 +123,6 @@ uv run ruff check src tests
 uv run mypy src
 ```
 
-`tests/live/` contains real-money live-trading tests, gated separately — see [tests/live/README.md](https://github.com/efg-hermes-younit/younit-python/blob/master/tests/live/README.md). Not part of the standard workflow above.
-
 ## Security
 
 See [SECURITY.md](https://github.com/efg-hermes-younit/younit-python/blob/master/SECURITY.md) before reporting vulnerabilities.

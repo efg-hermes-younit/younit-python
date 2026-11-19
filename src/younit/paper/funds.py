@@ -1,9 +1,16 @@
-"""Fund order rules for paper trading. Every fund rule lives in this module.
+"""Fund order bookkeeping for paper trading.
 
-- Execution day: the first call on a later Cairo trading day (Sunday to
-  Thursday) after the order was placed.
-- Price source: the fund-list price (``Fund.nav``) at that moment, which is
-  the previous day's price.
+Fund facts (valuation, order days, cut-off, currency) come only from
+:mod:`younit.fund_rules`. This module adds the paper account's bookkeeping.
+
+- When an order fills (:func:`fill_plan`):
+  - BACKWARD fund (Money Market), placed before the cut-off on a business day:
+    fills at once at the current fund-list price.
+  - BACKWARD fund otherwise: fills on the effective order day, at the fund-list
+    price then.
+  - FORWARD fund: fills on the first call on the business day after the
+    effective order day, at the fund-list price then (that day's end-of-day NAV).
+- Only EGP funds are supported.
 - Subscription: cash is reserved at placement (quantity x order price + fees).
   At execution the order buys the largest whole number of units, up to the
   units asked for, that the reserved cash covers after fees. The rest is
@@ -17,17 +24,39 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
-from younit.paper.session import CAIRO_TZ, is_trading_day
+from younit.fund_rules import (
+    CAIRO_TZ,
+    Side,
+    Valuation,
+    effective_order_day,
+    next_business_day,
+    rules_for,
+)
+from younit.models.funds import Fund
 
 _EPSILON = 1e-9
 REJECTED_PRICE_REASON = "Fund price rose above the reserved cash."
+NON_EGP_MESSAGE = "USD funds are not supported in paper trading yet."
+
+
+def fill_plan(fund: Fund, now: datetime, side: Side) -> tuple[date, bool]:
+    """(day the order fills, whether it fills right now at placement)."""
+    order_day = effective_order_day(fund, now, side)
+    if rules_for(fund).valuation is Valuation.BACKWARD:
+        return order_day, order_day == now.astimezone(CAIRO_TZ).date()
+    return next_business_day(fund, order_day, side), False
+
+
+def is_supported(fund: Fund) -> bool:
+    """Paper trading supports EGP funds only."""
+    return rules_for(fund).currency == "EGP"
 
 
 @dataclass(frozen=True)
 class FundRules:
-    """Configurable fund rules. Defaults: no fees."""
+    """Paper bookkeeping for fund orders (fees). Defaults: no fees."""
 
     fee_bps: float = 0.0
     flat_fee: float = 0.0
@@ -42,12 +71,6 @@ class FundRules:
         """Cash reserved at placement: the order amount plus its fees."""
         amount = units * order_price
         return round(amount + self.fee(amount), 2)
-
-    def execution_due(self, placed_at: datetime, now: datetime) -> bool:
-        """True on the first call on a later Cairo trading day."""
-        placed_day = placed_at.astimezone(CAIRO_TZ).date()
-        today = now.astimezone(CAIRO_TZ).date()
-        return today > placed_day and is_trading_day(today)
 
     def units_to_buy(self, requested: int, price: float, reserved: float) -> int:
         """Largest whole n <= requested with n x price + fees(n x price) <= reserved."""

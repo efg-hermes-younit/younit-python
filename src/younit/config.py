@@ -97,7 +97,7 @@ class Settings(BaseSettings):
     )
     api_version: str = Field(
         default="1.0",
-        description="Sets x-api-version header. Set younit_VERSION.",
+        description="Sets x-api-version header. Set EFG_API_VERSION.",
     )
 
     # --- HTTP ---

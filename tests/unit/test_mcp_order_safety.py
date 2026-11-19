@@ -220,10 +220,67 @@ class TestFundOrderValueUsesLatestFundPrice:
 
     @pytest.mark.parametrize("tool", ["buy_fund", "sell_fund"])
     def test_low_ai_price_cannot_slip_under_the_cap(self, stub: StubClient, tool: str) -> None:
-        # 100 units x 0.01 would be 1 EGP; at the real NAV of 50 it is 5,000 EGP.
-        with pytest.raises(ToolError, match=r"Order value 5,000\.00 EGP exceeds"):
+        # 100 units x 0.01 would be 1 EGP; at NAV 50 (forward fund, +5%) it is 5,250 EGP.
+        with pytest.raises(ToolError, match=r"Order value 5,250\.00 EGP exceeds"):
             _call(tool, {"fund_id": 7, "qty": 100, "price": 0.01})
         assert stub.calls == []
+
+    def test_usd_fund_is_refused_while_the_cap_is_on(self, stub: StubClient) -> None:
+        stub.funds = [
+            Fund(securityID=7, price=10.0, fundType="Fixed income", currencyShortName="USD")
+        ]
+        with pytest.raises(ToolError) as caught:
+            _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 10.0})
+        assert (
+            "This fund is priced in USD; the order value cap is in EGP, so USD fund orders "
+            "are refused while EFG_MCP_MAX_ORDER_VALUE_EGP is set."
+        ) in str(caught.value)
+        assert stub.calls == []
+        assert mcp_server._order_counter.count == 0
+
+    def test_usd_fund_is_allowed_with_the_cap_off(
+        self, stub: StubClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EFG_MCP_MAX_ORDER_VALUE_EGP", "0")
+        monkeypatch.setattr(mcp_server, "_safety", SafetySettings())
+        stub.funds = [
+            Fund(securityID=7, price=10.0, fundType="Fixed income", currencyShortName="USD")
+        ]
+        _call("sell_fund", {"fund_id": 7, "qty": 1, "price": 10.0})
+        assert [name for name, _ in stub.calls] == ["sell_fund"]
+
+    def test_egp_fund_with_explicit_currency_is_unchanged(self, stub: StubClient) -> None:
+        stub.funds = [
+            Fund(securityID=7, price=50.0, fundType="Money Market", currencyShortName="EGP")
+        ]
+        _call("buy_fund", {"fund_id": 7, "qty": 20, "price": 50})
+        assert [name for name, _ in stub.calls] == ["buy_fund"]
+
+    @pytest.mark.parametrize(
+        ("fund_type", "qty", "allowed"),
+        [
+            # Money Market is backward: valued at the fund-list price, no buffer.
+            ("Money Market", 20, True),  # 20 x 50 = 1,000 EGP, at the cap
+            ("Money Market", 21, False),  # 1,050 EGP
+            # Every other type is forward: fund-list price x 1.05.
+            ("Equity", 19, True),  # 19 x 52.5 = 997.50 EGP
+            ("Equity", 20, False),  # 20 x 52.5 = 1,050 EGP
+            ("Commodities", 20, False),
+            ("Fixed income", 20, False),
+        ],
+    )
+    def test_cap_adds_the_buffer_only_for_forward_funds(
+        self, stub: StubClient, fund_type: str, qty: int, allowed: bool
+    ) -> None:
+        stub.funds = [Fund(securityID=7, price=50.0, fundType=fund_type)]
+        assert mcp_server.FORWARD_FUND_PRICE_BUFFER == 1.05
+        if allowed:
+            _call("buy_fund", {"fund_id": 7, "qty": qty, "price": 50})
+            assert [name for name, _ in stub.calls] == ["buy_fund"]
+        else:
+            with pytest.raises(ToolError, match="safety cap"):
+                _call("buy_fund", {"fund_id": 7, "qty": qty, "price": 50})
+            assert stub.calls == []
 
     @pytest.mark.parametrize("tool", ["buy_fund", "sell_fund"])
     def test_high_ai_price_does_not_block_an_order_under_the_cap(
@@ -284,14 +341,15 @@ class TestFundOrderValueUsesLatestFundPrice:
         cache = FundPriceCache(clock=lambda: now[0])
         fetches: list[int] = []
 
-        def fetch() -> list[tuple[int | None, float | None]]:
+        def fetch() -> list[Fund]:
             fetches.append(1)
-            return [(7, 50.0 + len(fetches))]
+            return [Fund(securityID=7, price=50.0 + len(fetches), fundType="Equity")]
 
-        assert cache.price(7, fetch) == 51.0
-        assert cache.price(7, fetch) == 51.0
+        first = cache.fund(7, fetch)
+        assert (first.nav, first.fund_type) == (51.0, "Equity")
+        assert cache.fund(7, fetch).nav == 51.0
         now[0] = datetime(2026, 11, 18, 22, 1, tzinfo=UTC)  # 00:01 Cairo, next day
-        assert cache.price(7, fetch) == 52.0
+        assert cache.fund(7, fetch).nav == 52.0
         assert len(fetches) == 2
 
     def test_disabled_cap_does_not_fetch_the_fund_list(

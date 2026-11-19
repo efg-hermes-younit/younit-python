@@ -43,6 +43,8 @@ from zoneinfo import ZoneInfo
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from younit.models.funds import Fund
+
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
 
 _DEFAULT_MAX_ORDER_VALUE_EGP = 1_000
@@ -229,10 +231,12 @@ def check_order_inputs(qty: int | None, price: float | None) -> None:
 
 
 class FundPriceCache:
-    """Each fund's latest price from the fund list, fetched at most once per Cairo day.
+    """Each fund's fund-list row, fetched at most once per Cairo day.
 
-    Funds are priced once a day, so one fund-list read per day is enough for every
-    order. A failed fetch is not cached: the next fund order tries again.
+    The whole row is kept (ID, name, fund type, currency, order days, cut-off,
+    price) so the fund's rules can be read from it. Funds are priced once a day,
+    so one fund-list read per day is enough for every order. A failed fetch is
+    not cached: the next fund order tries again.
 
     Args:
         clock: Returns the current time as a timezone-aware datetime. Defaults
@@ -242,20 +246,15 @@ class FundPriceCache:
     def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
         self._clock = clock or (lambda: datetime.now(CAIRO_TZ))
         self._lock = threading.Lock()
-        self._prices: dict[int, float] = {}
+        self._funds: dict[int, Fund] = {}
         self._date: date | None = None
 
-    def price(
-        self,
-        fund_id: int,
-        fetch: Callable[[], Iterable[tuple[int | None, float | None]]],
-    ) -> float:
-        """Return the fund's latest price, calling ``fetch`` once per Cairo day.
+    def fund(self, fund_id: int, fetch: Callable[[], Iterable[Fund]]) -> Fund:
+        """Return the fund's row with a usable price, calling ``fetch`` once per Cairo day.
 
         Args:
-            fund_id: The fund to price.
-            fetch: Returns ``(fund_id, price)`` pairs for every listed fund.
-                Its exceptions propagate (nothing is cached).
+            fund_id: The fund to look up.
+            fetch: Returns the fund list. Its exceptions propagate (nothing is cached).
 
         Raises:
             ValueError: The fund is not listed or has no usable price.
@@ -263,16 +262,19 @@ class FundPriceCache:
         today = self._clock().astimezone(CAIRO_TZ).date()
         with self._lock:
             if self._date != today:
-                self._prices = {
-                    fid: float(nav)
-                    for fid, nav in fetch()
-                    if fid is not None and nav is not None and math.isfinite(nav) and nav > 0
+                self._funds = {
+                    f.fund_id: f
+                    for f in fetch()
+                    if f.fund_id is not None
+                    and f.nav is not None
+                    and math.isfinite(f.nav)
+                    and f.nav > 0
                 }
                 self._date = today
-            price = self._prices.get(fund_id)
-        if price is None:
+            fund = self._funds.get(fund_id)
+        if fund is None:
             raise ValueError(FUND_PRICE_UNAVAILABLE_MESSAGE)
-        return price
+        return fund
 
 
 def check_order_value(

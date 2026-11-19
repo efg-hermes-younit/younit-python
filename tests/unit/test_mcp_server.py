@@ -659,3 +659,52 @@ class TestAccountInfoPrivacy:
         for raw in (email, mobile):
             if raw and len(raw) > 5:
                 assert raw not in str(result)
+
+
+TIMEOUT_CASES = [
+    (999, 30.0),
+    (30, 30.0),
+    (12.5, 12.5),
+    (1, 1.0),
+    (0, 1.0),
+    (-4, 1.0),
+    (float("nan"), 1.0),
+]
+
+
+class TestToolTimeoutsAreClamped:
+    def setup_method(self) -> None:
+        self._orig_client = mcp_server._client
+
+    def teardown_method(self) -> None:
+        mcp_server._client = self._orig_client
+
+    @pytest.mark.parametrize(("requested", "used"), TIMEOUT_CASES)
+    def test_market_status(self, requested: float, used: float) -> None:
+        mock_client = MagicMock()
+        mock_client.market_status.return_value = "open"
+        mcp_server._client = mock_client
+
+        assert mcp_server.market_status(market_id=1, timeout_seconds=requested) == "open"
+        mock_client.market_status.assert_called_once_with(market_id=1, timeout=used)
+
+    @pytest.mark.parametrize(("requested", "used"), TIMEOUT_CASES)
+    def test_streaming_quote(
+        self, monkeypatch: pytest.MonkeyPatch, requested: float, used: float
+    ) -> None:
+        import threading
+
+        waits: list[float | None] = []
+
+        class _RecordingEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                waits.append(timeout)
+                return False
+
+        mock_client = MagicMock()
+        mcp_server._client = mock_client
+        monkeypatch.setattr(mcp_server.threading, "Event", _RecordingEvent)
+
+        assert mcp_server.streaming_quote("COMI", timeout_seconds=requested) is None
+        assert waits == [used]
+        mock_client.streaming.unsubscribe.assert_called_once()

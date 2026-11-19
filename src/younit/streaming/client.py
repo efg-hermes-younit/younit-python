@@ -394,9 +394,8 @@ class StreamingClient:
         Args:
             subscription: The :class:`~younit.models.streaming.Subscription`
                 returned by a ``subscribe_*`` call. Also accepts a composite
-                handle whose ``_ls_subscription`` is a ``list[Subscription]``
-                (e.g. from :meth:`~younit.client.Client.stream_top_movers`) —
-                each underlying per-symbol subscription is unsubscribed in turn.
+                handle whose ``_ls_subscription`` is a ``list[Subscription]``;
+                each underlying subscription is unsubscribed in turn.
 
         Raises:
             StreamingError: If the unsubscription fails.

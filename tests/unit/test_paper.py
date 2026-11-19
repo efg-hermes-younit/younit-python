@@ -34,8 +34,8 @@ from younit.paper.session import MarketSession
 from younit.paper.store import PaperStore
 
 CAIRO = ZoneInfo("Africa/Cairo")
-# November 2026: 18 is a Wednesday, 19 Thursday, 20 Friday, 21 Saturday, 22 Sunday.
-WED, THU, FRI, SAT, SUN = 18, 19, 20, 21, 22
+# November 2026: 18 is a Wednesday, 19 Thursday, 20 Friday, 21 Saturday, 22 Sunday, 23 Monday.
+WED, THU, FRI, SAT, SUN, MON = 18, 19, 20, 21, 22, 23
 FUND_ID = 7
 
 
@@ -426,16 +426,17 @@ class TestFunds:
         assert FundRules().units_to_buy(2, 25.2, 50.5) == 2
         assert FundRules(fee_bps=100).units_to_buy(2, 25.2, 50.5) == 1
 
-    def test_thursday_order_fills_on_sunday(
+    def test_thursday_evening_forward_order_fills_on_monday(
         self, broker: PaperBroker, clock: Clock, market: Market
     ) -> None:
+        # After the cut-off: counts for Sunday; forward, so it fills on Monday at Sunday's NAV.
         clock.now = at(THU, 20)
         order_id = self._subscribe(broker)
         market.set_nav(25.0)
-        for day in (FRI, SAT):
-            clock.now = at(day, 12)
+        for day, hour in ((FRI, 12), (SAT, 12), (SUN, 8), (SUN, 15)):
+            clock.now = at(day, hour)
             assert broker.get_order(order_id).status_text == "Pending"
-        clock.now = at(SUN, 8)
+        clock.now = at(MON, 8)
         assert broker.get_order(order_id).status_text == "Filled"
 
     def test_cancel_releases_the_cash(self, broker: PaperBroker) -> None:
@@ -486,6 +487,100 @@ class TestFunds:
         [row] = broker.positions(1)
         assert (row.stock_id, row.is_fund, row.quantity) == (FUND_ID, True, 2)
         assert broker.positions(18) == []
+
+
+def _fund(nav: float, fund_type: str, currency: str = "EGP", **rows: Any) -> Fund:
+    """A fund-list row like the live one (cut-off 11:00 AM, Sunday to Thursday)."""
+    return Fund.model_validate(
+        {
+            "securityID": FUND_ID,
+            "securityName": f"{fund_type} Fund",
+            "fundType": fund_type,
+            "price": nav,
+            "currencyShortName": currency,
+            "cutOffTime": "11:00 AM",
+            "subscriptionsDays": ["S", "M", "T", "W", "Th"],
+            "redemptionsDays": ["S", "M", "T", "W", "Th"],
+            **rows,
+        }
+    )
+
+
+class TestFundTimingFromFundRules:
+    """Paper fund fills follow fund_rules, read from the fund's own fund-list row."""
+
+    def _set(self, market: Market, fund: Fund) -> None:
+        market.funds = [fund]
+
+    def test_money_market_before_cut_off_fills_at_once(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        self._set(market, _fund(24.0, "Money Market"))
+        clock.now = at(WED, 10, 59)
+        order = broker.place_fund_order(FUND_ID, 2, OperationType.BUY, 25.0)
+        assert (order.status_text, order.filled_quantity, order.average_price) == (
+            "Filled",
+            2,
+            24.0,
+        )
+        assert _cash(broker) == 100_000 - 48
+
+    def test_money_market_after_cut_off_fills_on_the_next_business_day(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        self._set(market, _fund(24.0, "Money Market"))
+        clock.now = at(WED, 11)  # at the cut-off counts as after it
+        order_id = broker.place_fund_order(FUND_ID, 2, OperationType.BUY, 25.0).order_id
+        assert broker.get_order(order_id or 0).status_text == "Pending"
+        self._set(market, _fund(24.5, "Money Market"))
+        clock.now = at(THU, 8)
+        order = broker.get_order(order_id or 0)
+        assert (order.status_text, order.average_price) == ("Filled", 24.5)
+
+    @pytest.mark.parametrize("fund_type", ["Equity", "Commodities"])
+    def test_forward_fund_fills_the_business_day_after_the_order_day(
+        self, broker: PaperBroker, clock: Clock, market: Market, fund_type: str
+    ) -> None:
+        self._set(market, _fund(24.0, fund_type))
+        clock.now = at(WED, 10)  # before the cut-off: the order day is Wednesday
+        order_id = broker.place_fund_order(FUND_ID, 2, OperationType.BUY, 25.0).order_id or 0
+        clock.now = at(WED, 16)
+        assert broker.get_order(order_id).status_text == "Pending"
+        # Thursday's first call sees Wednesday's end-of-day NAV in the fund list.
+        self._set(market, _fund(24.8, fund_type))
+        clock.now = at(THU, 9)
+        order = broker.get_order(order_id)
+        assert (order.status_text, order.average_price) == ("Filled", 24.8)
+
+    def test_gold_fund_uses_its_own_days(
+        self, broker: PaperBroker, clock: Clock, market: Market
+    ) -> None:
+        # The live gold fund lists M, T, W, Th and S (Sunday).
+        days = ["M", "T", "W", "Th", "S"]
+        self._set(
+            market,
+            _fund(24.0, "Commodities", subscriptionsDays=days, redemptionsDays=days),
+        )
+        clock.now = at(THU, 12)  # after the cut-off: order day Sunday, fills Monday
+        order_id = broker.place_fund_order(FUND_ID, 1, OperationType.BUY, 25.0).order_id or 0
+        clock.now = at(SUN, 15)
+        assert broker.get_order(order_id).status_text == "Pending"
+        clock.now = at(MON, 9)
+        assert broker.get_order(order_id).status_text == "Filled"
+
+    def test_usd_fund_is_refused(self, broker: PaperBroker, market: Market, tmp_path: Path) -> None:
+        self._set(market, _fund(10.0, "Fixed income", currency="USD"))
+        with pytest.raises(
+            InvalidOrder, match=r"USD funds are not supported in paper trading yet\."
+        ):
+            broker.place_fund_order(FUND_ID, 1, OperationType.BUY, 10.0)
+        assert broker.list_orders() == []
+        assert _cash(broker) == 100_000
+
+    def test_fund_not_in_the_list_is_refused(self, broker: PaperBroker, market: Market) -> None:
+        market.funds = []
+        with pytest.raises(InvalidOrder, match="not in the fund list"):
+            broker.place_fund_order(FUND_ID, 1, OperationType.BUY, 10.0)
 
 
 # ---------------------------------------------------------------------------

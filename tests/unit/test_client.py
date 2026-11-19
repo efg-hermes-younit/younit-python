@@ -1220,23 +1220,33 @@ class TestPlaceOrder:
         assert result.is_market_price is True
         assert result.status_text is None
 
-    def test_list_orders_failure_falls_back_to_stub(self, respx_mock, monkeypatch):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            APIError("boom", status_code=500),
+            InvalidOrder("no profile"),
+            httpx.ReadTimeout("read timed out"),
+            httpx.ConnectError("connection reset"),
+        ],
+        ids=["api-error", "other-efg-error", "http-timeout", "http-connect-error"],
+    )
+    def test_list_orders_failure_falls_back_to_stub(self, respx_mock, monkeypatch, error):
         client = _make_client(respx_mock)
         self._mock_buying_power(respx_mock)
-        respx_mock.post(f"{FAKE_BASE_URL}/api/v1/orders/normal").mock(
+        order_route = respx_mock.post(f"{FAKE_BASE_URL}/api/v1/orders/normal").mock(
             return_value=httpx.Response(200, json=self.NEW_SHAPE_RESPONSE)
         )
-        monkeypatch.setattr(
-            client, "list_orders", MagicMock(side_effect=APIError("boom", status_code=500))
-        )
+        monkeypatch.setattr(client, "list_orders", MagicMock(side_effect=error))
 
         try:
             result = client.buy(symbol="COMI", qty=1, limit=None, confirm=True)
         finally:
             client.close()
 
+        # The order was accepted: no exception, one order request, honest status.
         assert result.order_id == 54250949
-        assert result.status_text is None
+        assert result.status_text == "Placed; status unknown, check list_orders"
+        assert order_route.call_count == 1
 
     def test_list_orders_defaults_profile_id_and_market_id(self, respx_mock):
         client = _make_client(respx_mock)
@@ -2237,3 +2247,101 @@ class TestNilexMarket:
         finally:
             client.close()
         assert (quote.market_id, quote.market_name) == (99, None)
+
+
+class TestOrderInputValidation:
+    """Bad order inputs raise InvalidOrder before any request (live and paper)."""
+
+    @pytest.fixture(params=["live", "paper"])
+    def client(self, request, respx_mock):
+        client = _make_client(respx_mock)
+        if request.param == "paper":
+            # The paper broker must never see invalid input either.
+            client._paper = MagicMock()
+        yield client
+        client.close()
+
+    @staticmethod
+    def _assert_nothing_sent(client, respx_mock):
+        assert respx_mock.calls.call_count == 0
+        if isinstance(client._paper, MagicMock):
+            assert client._paper.method_calls == []
+
+    @pytest.mark.parametrize(
+        ("qty", "limit", "expire"),
+        [
+            (0, 10.0, "day"),
+            (-5, 10.0, "day"),
+            (True, 10.0, "day"),
+            (1.5, 10.0, "day"),
+            ("10", 10.0, "day"),
+            (10, 0.0, "day"),
+            (10, -1.0, "day"),
+            (10, float("nan"), "day"),
+            (10, float("inf"), "day"),
+            (10, True, "day"),
+            (10, 10.0, "week"),
+            (10, None, "weekly"),
+            (10, None, 7),
+        ],
+    )
+    def test_stock_order_inputs(self, client, respx_mock, qty, limit, expire):
+        with pytest.raises(InvalidOrder):
+            client.place_order("COMI", qty, OperationType.BUY, limit=limit, expire=expire)
+        self._assert_nothing_sent(client, respx_mock)
+
+    @pytest.mark.parametrize(
+        ("qty", "price", "expire"),
+        [
+            (0, 10.0, "day"),
+            (True, 10.0, "day"),
+            (2.5, 10.0, "day"),
+            (10, 0.0, "day"),
+            (10, float("nan"), "day"),
+            (10, None, "day"),
+            (10, 10.0, "month"),
+        ],
+    )
+    def test_fund_order_inputs(self, client, respx_mock, qty, price, expire):
+        with pytest.raises(InvalidOrder):
+            client.place_fund_order(7, qty, OperationType.BUY, price, expire=expire)
+        self._assert_nothing_sent(client, respx_mock)
+
+    @pytest.mark.parametrize(
+        ("qty", "price"),
+        [(None, None), (0, None), (None, -1.0), (True, None), (None, float("nan"))],
+    )
+    @pytest.mark.parametrize("method", ["amend_order", "amend_fund_order"])
+    def test_amend_inputs(self, client, respx_mock, method, qty, price):
+        with pytest.raises(InvalidOrder):
+            getattr(client, method)(123, qty=qty, price=price)
+        self._assert_nothing_sent(client, respx_mock)
+
+    def test_amend_without_changes_names_the_problem(self, client, respx_mock):
+        with pytest.raises(InvalidOrder, match="Amend needs a new qty or a new price"):
+            client.amend_order(123)
+
+    @pytest.mark.parametrize(("qty", "price"), [(5, None), (None, 9.5), (5, 9.5)])
+    def test_valid_amend_reaches_the_paper_broker(self, respx_mock, qty, price):
+        client = _make_client(respx_mock)
+        client._paper = MagicMock()
+        try:
+            client.amend_order(123, qty=qty, price=price)
+        finally:
+            client.close()
+        client._paper.amend_order.assert_called_once_with(123, qty=qty, price=price)
+
+    @pytest.mark.parametrize(
+        ("given", "normalized"),
+        [("day", "day"), ("DAY", "day"), ("Day", "day"), (" gtd ", "gtd"), ("GTD", "gtd")],
+    )
+    def test_expire_is_case_insensitive(self, respx_mock, given, normalized):
+        client = _make_client(respx_mock)
+        client._paper = MagicMock()
+        try:
+            client.place_order("COMI", 10, OperationType.BUY, limit=10.0, expire=given)
+            client.place_fund_order(7, 1, OperationType.BUY, 10.0, expire=given)
+        finally:
+            client.close()
+        assert client._paper.place_order.call_args.args[4] == normalized
+        client._paper.place_fund_order.assert_called_once()

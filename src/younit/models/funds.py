@@ -52,6 +52,10 @@ class Fund(BaseModel):
         can_invest: Whether subscriptions are currently allowed.
         is_gold_fund: Whether this is a gold-backed fund.
         is_user_subscribed: Whether the authenticated user holds units.
+        subscription_days: Day codes on which subscriptions are accepted
+            (raw ``subscriptionsDays``, e.g. ``["S", "M", "T", "W", "Th"]``).
+        redemption_days: Day codes on which redemptions are accepted
+            (raw ``redemptionsDays``).
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -74,6 +78,8 @@ class Fund(BaseModel):
     can_invest: bool = Field(default=False, alias="canInvest")
     is_gold_fund: bool = Field(default=False, alias="isGoldFund")
     is_user_subscribed: bool = Field(default=False, alias="isUserSubscribed")
+    subscription_days: list[str] | None = Field(default=None, alias="subscriptionsDays")
+    redemption_days: list[str] | None = Field(default=None, alias="redemptionsDays")
 
     @field_validator("cut_off_time", mode="before")
     @classmethod

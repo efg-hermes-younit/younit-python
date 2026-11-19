@@ -85,10 +85,18 @@ Fund fees are separate and are 0 by default.
 
 ## Fund orders
 
-Fund orders reserve cash and fill on the next trading day at the previous day's price, buying as many whole units as the reserved cash covers after fees (up to the units you asked for). The rest is released. They fill when your program next runs.
+Each fund's rules come from its own row in the live fund list, the same way EFG Hermes handles real fund orders (Mutual Funds Training Material, Feb 2026):
 
-- **Subscribe** (`buy_fund`): the order shows as "Pending" and reserves quantity x price plus fees. It is refused if there is not enough free cash. On the first call on a later trading day (Sunday to Thursday) it fills at the fund-list price at that moment. If the price rose so much that not even one unit fits, the order is "Rejected" and all the cash is released.
-- **Redeem** (`sell_fund`): the units are reserved at once. On the next trading day the account receives units x price minus fees.
+- **Cut-off.** The fund's `cutOffTime` (Cairo time; 12:00 if missing). An order placed before the cut-off on one of the fund's order days counts for that day. Otherwise it counts for the fund's next order day.
+- **Order days.** The fund's subscription days (`buy_fund`) and redemption days (`sell_fund`), from the fund list. For example the USD Fixed Income fund takes subscriptions Sunday to Thursday but redemptions only on Wednesday.
+- **Price.** Money Market funds are priced backward: the order gets the previous day's price, which the fund list already shows. Before the cut-off on an order day the order fills at once; otherwise it fills on its order day. All other funds are priced forward: the order gets the end-of-day price of its order day, so it fills on the first call on the fund's next order day, at the fund-list price then.
+- **Currency.** Only EGP funds work in paper trading. USD funds are refused: "USD funds are not supported in paper trading yet."
+- **Holidays.** Public holidays are not handled: an order day is any weekday on which the fund accepts orders.
+
+Fills happen only when your program calls the SDK, and buy as many whole units as the reserved cash covers after fees (up to the units you asked for). The rest is released.
+
+- **Subscribe** (`buy_fund`): the order shows as "Pending" and reserves quantity x price plus fees. It is refused if there is not enough free cash. If the price rose so much that not even one unit fits, the order is "Rejected" and all the cash is released.
+- **Redeem** (`sell_fund`): the units are reserved at once. When the order fills, the account receives units x price minus fees.
 - **Cancel** a pending fund order with `cancel_fund_order` (or `cancel_order`); its reservation is released. Fund orders cannot be amended.
 - Fund holdings show in `fund_positions` and `positions` (market 1), valued at the latest fund-list price. Pending orders show in `list_orders`, not in positions. Reserved cash is not part of `buying_power`.
 

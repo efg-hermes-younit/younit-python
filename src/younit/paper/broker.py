@@ -28,8 +28,14 @@ from younit.models.orders import Order, OrderHistoryEntry
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
 from younit.models.streaming import OrderUpdate, Subscription
 from younit.paper.fees import INCLUDE_FEES_IN_AVG_COST, FeeModel
-from younit.paper.funds import REJECTED_PRICE_REASON, FundRules
-from younit.paper.session import CAIRO_TZ, MarketSession, cairo_now
+from younit.paper.funds import (
+    NON_EGP_MESSAGE,
+    REJECTED_PRICE_REASON,
+    FundRules,
+    fill_plan,
+    is_supported,
+)
+from younit.paper.session import CAIRO_TZ, MarketSession, cairo_now, is_trading_day
 from younit.paper.store import PaperStore
 
 if TYPE_CHECKING:
@@ -94,6 +100,17 @@ def _parse(stamp: object) -> datetime | None:
     except ValueError:
         return None
     return when if when.tzinfo else when.replace(tzinfo=CAIRO_TZ)
+
+
+def _fund_order_due(order: dict[str, Any], now: datetime) -> bool:
+    """True once the order's fill day (``due_on``, set from the fund rules) has come."""
+    today = now.astimezone(CAIRO_TZ).date()
+    try:
+        return today >= date.fromisoformat(str(order["due_on"]))
+    except (KeyError, ValueError):
+        # Orders saved before fund rules existed: the first call on a later trading day.
+        placed = (_parse(order.get("placed_at")) or now).astimezone(CAIRO_TZ).date()
+        return today > placed and is_trading_day(today)
 
 
 def _side_name(order: dict[str, Any]) -> str:
@@ -252,14 +269,20 @@ class PaperBroker:
     def place_fund_order(
         self, fund_id: int, qty: int, operation: OperationType, price: float
     ) -> Order:
-        """Place a paper fund order; it executes on the next trading day."""
+        """Place a paper fund order; when it fills depends on the fund's rules."""
 
         def action(now: datetime, events: list[dict[str, str | None]]) -> Order:
             if qty <= 0:
                 raise InvalidOrder(f"qty must be a positive integer, got {qty}")
             if not math.isfinite(price) or price <= 0:
                 raise InvalidOrder(f"price must be a positive number, got {price}")
+            fund = self._listed_fund(fund_id)
+            if not is_supported(fund):
+                raise InvalidOrder(NON_EGP_MESSAGE)
             side = "buy" if operation == OperationType.BUY else "sell"
+            due_on, fill_now = fill_plan(
+                fund, now, "subscription" if side == "buy" else "redemption"
+            )
             reserved_cash = 0.0
             if side == "buy":
                 reserved_cash = self._fund_rules.subscription_reserve(qty, price)
@@ -284,17 +307,34 @@ class PaperBroker:
                 stock_id=None,
                 fund_id=fund_id,
                 symbol=None,
-                name=self._fund_name(fund_id),
+                name=fund.name or self._fund_name(fund_id),
                 expire="day",
                 expire_date=None,
                 status=PENDING,
                 reserved_cash=reserved_cash,
                 now=now,
             )
+            order["due_on"] = due_on.isoformat()
             events.append(self._event(order, "ADD"))
+            if fill_now and fund.nav is not None and fund.nav > 0:
+                # Backward (Money Market) fund before the cut-off: the price is known now.
+                self._execute_fund(order, float(fund.nav), now, events)
             return self._order_model(order, full=True)
 
         return self._call(action)
+
+    def _listed_fund(self, fund_id: int) -> Fund:
+        """The fund's live fund-list row; its rules decide when the order fills."""
+        try:
+            fund = self._fund_map().get(fund_id)
+        except Exception as exc:
+            _log.warning("paper_fund_list_failed", error=type(exc).__name__)
+            raise InvalidOrder(
+                "Could not read the fund list, so the fund order cannot be placed. Try again later."
+            ) from None
+        if fund is None:
+            raise InvalidOrder(f"Fund {fund_id} is not in the fund list.")
+        return fund
 
     def amend_fund_order(self, order_id: int) -> bool:
         """Fund orders cannot be amended in paper trading."""
@@ -517,9 +557,7 @@ class PaperBroker:
         due = [
             o
             for o in self._sorted_orders()
-            if o["kind"] == "fund"
-            and o["status"] == PENDING
-            and self._fund_rules.execution_due(_parse(o["placed_at"]) or now, now)
+            if o["kind"] == "fund" and o["status"] == PENDING and _fund_order_due(o, now)
         ]
         if not due:
             return

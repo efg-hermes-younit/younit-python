@@ -36,9 +36,8 @@ class Subscription:
         _ls_subscription: Internal Lightstreamer subscription object. Do not
             use directly unless you need raw Lightstreamer control. May also
             be a ``list[Subscription]`` for composite handles that aggregate
-            several underlying subscriptions (e.g.
-            :meth:`~younit.client.Client.stream_top_movers`) —
-            ``StreamingClient.unsubscribe`` tears down each one in turn.
+            several underlying subscriptions; ``StreamingClient.unsubscribe``
+            tears down each one in turn.
     """
 
     stream_type: str
@@ -150,13 +149,13 @@ class SymbolUpdate:
 
 
 # ---------------------------------------------------------------------------
-# stream_top_movers() ranked-entry model
+# get_top_movers() ranked-entry model
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class TopMover:
-    """A single ranked entry in a :meth:`~younit.client.Client.stream_top_movers` update.
+    """A single ranked entry returned by :meth:`~younit.client.Client.get_top_movers`.
 
     Built client-side from the latest :class:`SymbolUpdate` seen for a watched
     symbol — not a distinct API response shape.

@@ -6,8 +6,10 @@ EFG ONE trading capabilities to Claude and other MCP clients.
 ## Installation
 
 ```bash
-pip install younit
-younit-mcp --help
+git clone https://github.com/efg-hermes-younit/younit-python.git
+cd younit-python
+uv sync
+uv run younit-mcp --help
 ```
 
 ## Authentication

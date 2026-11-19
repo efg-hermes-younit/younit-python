@@ -42,6 +42,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from younit.client import Client
 from younit.exceptions import AuthError, ConfigError, EFGError, RateLimited
+from younit.fund_rules import Valuation, rules_for
 from younit.mcp_server.safety import (
     FUND_PRICE_UNAVAILABLE_MESSAGE,
     DailyOrderCounter,
@@ -50,6 +51,7 @@ from younit.mcp_server.safety import (
     check_order_inputs,
     check_order_value,
 )
+from younit.models.funds import Fund
 from younit.models.streaming import OrderUpdate, Subscription, SymbolUpdate
 
 # ---------------------------------------------------------------------------
@@ -80,6 +82,9 @@ FUND_ORDER_HINT = (
     "later with list_orders or the fund order history; do not place the order again."
 )
 STREAMING_ORDERS_MAX_TIMEOUT = 30.0
+# market_status and streaming_quote waits are kept within these bounds (seconds).
+TOOL_MIN_TIMEOUT = 1.0
+TOOL_MAX_TIMEOUT = 30.0
 PAPER_INSTRUCTIONS = (
     "PAPER TRADING is on: orders are simulated locally with a paper account; "
     "no real orders are sent."
@@ -99,6 +104,13 @@ _paper: bool = False
 _order_counter: DailyOrderCounter = DailyOrderCounter()
 # Funds are listed on market 1; fund orders carry no market.
 _FUND_MARKET_ID = 1
+# Forward funds are valued for the cap at the fund-list price x this buffer, because
+# their real price (the end-of-day NAV of the order day) is not known yet.
+FORWARD_FUND_PRICE_BUFFER = 1.05
+NON_EGP_FUND_CAP_MESSAGE = (
+    "This fund is priced in USD; the order value cap is in EGP, so USD fund orders are "
+    "refused while EFG_MCP_MAX_ORDER_VALUE_EGP is set."
+)
 _fund_prices: FundPriceCache = FundPriceCache()
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -142,25 +154,38 @@ def _mark_paper(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _fetch_fund_prices() -> list[tuple[int | None, float | None]]:
+def _fetch_fund_list() -> list[Fund]:
     try:
-        funds = _get_client().list_funds(market_id=_FUND_MARKET_ID)
+        return list(_get_client().list_funds(market_id=_FUND_MARKET_ID))
     except RateLimited:
         raise
     except Exception:
         raise ValueError(FUND_PRICE_UNAVAILABLE_MESSAGE) from None
-    return [(fund.fund_id, fund.nav) for fund in funds]
+
+
+def _fund_cap_price(fund: Fund) -> float:
+    """Price used for the cap: the fund-list price, plus a buffer for forward funds.
+
+    Forward funds are priced at the end of the order day, which is not known yet.
+    """
+    nav = float(fund.nav or 0.0)
+    if rules_for(fund).valuation is Valuation.FORWARD:
+        return nav * FORWARD_FUND_PRICE_BUFFER
+    return nav
 
 
 def _check_fund_order(fund_id: int, qty: int, price: float, safety: SafetySettings) -> None:
-    """Value a fund order at qty x the fund's latest price, never the price the AI sends.
+    """Value a fund order from the fund list and its rules, never the price the AI sends.
 
     The AI's price is still checked (it is sent with the order) but never used for
     the cap.
     """
     check_order_inputs(qty, price)
     if safety.max_order_value_egp > 0:
-        check_order_value(qty, _fund_prices.price(fund_id, _fetch_fund_prices), safety)
+        fund = _fund_prices.fund(fund_id, _fetch_fund_list)
+        if rules_for(fund).currency != "EGP":
+            raise ValueError(NON_EGP_FUND_CAP_MESSAGE)
+        check_order_value(qty, _fund_cap_price(fund), safety)
 
 
 # ---------------------------------------------------------------------------
@@ -416,8 +441,10 @@ def _with_live_status(
 def quote(symbol: str) -> dict[str, Any]:
     """Get the current price snapshot for an EGX-listed stock.
 
-    Use this to get the current market price, allowed order price range
+    Use this to get the market price, allowed order price range
     (min/max prices in EGP), and trading flags before placing an order.
+    During market hours "last" can still be the previous close; for the live
+    price use streaming_quote.
 
     Args:
         symbol: EGX ticker code (e.g. "COMI" for Commercial International Bank,
@@ -449,14 +476,21 @@ def market_status(market_id: int = 1, timeout_seconds: float = 8.0) -> str:
     Args:
         market_id: Market identifier. 1 = EGX (Egypt Stock Exchange). Default 1.
         timeout_seconds: Max seconds to wait for a live status update before
-            giving up. Default 8 seconds.
+            giving up, between 1 and 30. Default 8 seconds.
 
     Returns:
         "open" or "closed" if a recognized status arrived in time,
         "unknown" if an unrecognized status code arrived, or
         "unreachable" if no update arrived at all within the timeout.
     """
-    return _get_client().market_status(market_id=market_id, timeout=timeout_seconds)
+    return _get_client().market_status(market_id=market_id, timeout=_clamp_timeout(timeout_seconds))
+
+
+def _clamp_timeout(seconds: float) -> float:
+    """Keep a tool's wait between 1 and 30 seconds (non-numbers get the minimum)."""
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return TOOL_MIN_TIMEOUT
+    return max(TOOL_MIN_TIMEOUT, min(float(seconds), TOOL_MAX_TIMEOUT))
 
 
 @_tool()
@@ -766,18 +800,20 @@ def search_stocks(query: str) -> list[dict[str, Any]]:
 
 @_tool()
 def get_order(order_id: int) -> dict[str, Any]:
-    """Get the current status of an order.
+    """Get an order's details (quantity, price, expiry). It has no status.
 
-    Use this to check whether a previously placed order was accepted,
-    filled, partially filled, cancelled, or rejected by the exchange.
+    The response never includes the order's status, and it can fail for orders
+    that are already closed (filled, cancelled or expired). To check whether an
+    order was accepted, filled or cancelled, use list_orders or
+    streaming_orders(order_id=...) instead.
 
     Args:
         order_id: The numeric order identifier (integer).
 
     Returns:
         Dict with order_id, stock_id, operation_type (Buy/Sell), quantity (shares),
-        price (EGP, null for market orders), status (integer status code),
-        filled_quantity (shares), and expire_date.
+        price (EGP, null for market orders), filled_quantity (shares), and
+        expire_date. status is always null.
     """
     return _get_client().get_order(order_id).model_dump(mode="json")
 
@@ -941,22 +977,23 @@ def historical_prices(
 
     Args:
         symbol: EGX ticker code (e.g. "COMI"). Always uppercase.
-        period: Look-back window. One of:
-            - "Day"   — intraday data for today
-            - "Week"  — last 7 days
-            - "Month" — last 30 days (default)
-            - "Year"  — last 365 days
+        period: Candle size, not a look-back window: one candle per "Day",
+            "Week", "Month" (default) or "Year". Choose the range with
+            date_from and date_to.
         date_from: Start date in YYYY-MM-DD format (e.g. "2026-06-05").
         date_to: End date in YYYY-MM-DD format (e.g. "2026-06-30").
 
     Returns:
         List of candle dicts, oldest first. Each candle has:
         - date: ISO datetime string
-        - open: Opening price in EGP
+        - open: Usually the previous candle's close (not the first trade), so it
+          can lie outside that candle's high/low
         - high: Highest price in EGP
         - low: Lowest price in EGP
-        - close: Closing price in EGP
+        - close: Last trade price of the period in EGP
         - volume: Number of shares traded in this period
+        Today's daily candle appears on the next trading day; for today's
+        prices use quote or streaming_quote.
     """
     candles = _get_client().historical_prices(
         symbol=symbol, period=period, date_from=date_from, date_to=date_to
@@ -973,8 +1010,9 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
 
     Args:
         symbol: EGX ticker code (e.g. "COMI"). Always uppercase.
-        timeout_seconds: How long to wait for a live update before giving up.
-            Default 5 seconds. Increase if the market is illiquid.
+        timeout_seconds: How long to wait for a live update before giving up,
+            between 1 and 30 seconds. Default 5 seconds. Increase if the market
+            is illiquid.
 
     Returns:
         Dict with live price data (symbol, last, bid, ask, volume, change_pct, etc.)
@@ -990,7 +1028,7 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
             event.set()
 
     sub = client.streaming.subscribe_quote(symbol, on_update=_on_update)
-    event.wait(timeout=timeout_seconds)
+    event.wait(timeout=_clamp_timeout(timeout_seconds))
     client.streaming.unsubscribe(sub)
     return result[0] if result else None
 
@@ -1156,7 +1194,8 @@ def _register_write_tools() -> None:
 
         Safety controls apply:
         - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty x the fund's latest price
-          (from the fund list, not the price passed here) exceeds the cap
+          (from the fund list, not the price passed here; +5% for funds priced
+          at the end of the day, i.e. all but money market) exceeds the cap
         - EFG_MCP_MAX_DAILY_ORDERS: Rejects if daily order count reached
 
         Args:
@@ -1183,7 +1222,8 @@ def _register_write_tools() -> None:
 
         Safety controls apply:
         - EFG_MCP_MAX_ORDER_VALUE_EGP: Rejects if qty x the fund's latest price
-          (from the fund list, not the price passed here) exceeds the cap
+          (from the fund list, not the price passed here; +5% for funds priced
+          at the end of the day, i.e. all but money market) exceeds the cap
         - EFG_MCP_MAX_DAILY_ORDERS: Rejects if daily order count reached
 
         Args:
