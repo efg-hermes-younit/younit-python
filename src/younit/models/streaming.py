@@ -323,11 +323,14 @@ class TradeUpdate:
         ticket_number: Exchange trade ticket number.
         price: Executed trade price in EGP.
         volume: Number of shares in this trade.
-        last_updated: Timestamp string.
+        last_updated: Trade time as an ``"HHMMSS"`` time string in UTC, no date.
         change_from_close: Price change vs previous close in EGP.
         change_pct_from_close: Percentage change vs previous close.
         transaction_type: Buy/sell side indicator.
         raw: Full raw field dict.
+
+    On subscribe, the server first sends the day's earlier trades (not in time
+    order), then live trades. Sort by ``last_updated`` and ``ticket_number``.
     """
 
     __slots__ = (

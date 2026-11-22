@@ -1,4 +1,4 @@
-"""Example 14 — Place an order and watch its lifecycle via the ActiveOrders stream.
+"""Example 18: Place an order and watch its lifecycle via the ActiveOrders stream.
 
 ⚠️  WARNING: This places a REAL order using real funds.
 
@@ -12,11 +12,11 @@ This example demonstrates:
 The ActiveOrders stream is the recommended way to see real-time order
 status (submitted -> accepted -> filled/cancelled); GET /api/v1/orders/
 {orderId}/info and place_order()'s confirm=True (now the default) resolve
-order_id immediately but never return real status — use this stream (or
+order_id immediately but never return real status. Use this stream (or
 list_orders()) for that.
 
 Prerequisites:
-- pip install lightstreamer-client-lib
+- Run `uv sync` in the repo folder
 - Set TRADING_ID and API_KEY in your environment or .env
 """
 
@@ -45,7 +45,7 @@ def on_error(exc: Exception) -> None:
 with Client() as client:
     print("Subscribing to the ActiveOrders stream...")
     order_sub = client.streaming.subscribe_orders(on_update=on_order_update, on_error=on_error)
-    print("Subscribed — waiting 1s for initial snapshot...\n")
+    print("Subscribed, waiting 1s for initial snapshot...\n")
     time.sleep(1)
 
     # quote = client.quote(SYMBOL)
@@ -53,7 +53,7 @@ with Client() as client:
     # print(f"Placing LIMIT BUY: 1 x {SYMBOL} @ {limit_price:.2f} EGP (market {quote.last:.2f})\n")
     # order = client.buy_limit(SYMBOL, qty=1, price=limit_price)
     # order = client.buy_market(SYMBOL, qty=1)
-    # print(f"Order placed — orderId: {order.order_id}\n")
+    # print(f"Order placed, orderId: {order.order_id}\n")
 
     print(f"Watching stream for {STREAM_SECONDS}s (Ctrl-C to stop early)...\n")
     try:

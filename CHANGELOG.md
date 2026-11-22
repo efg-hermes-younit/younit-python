@@ -25,8 +25,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - MCP server: stock order tools (`buy`, `sell`, `amend_order`, `cancel_order`) add the order's live status (`status_ui`, executed and total quantity) from one shared order-stream subscription. If no status arrives within 8 seconds, or streaming is unavailable, they return `live_status: "unknown"` with a hint to check with `streaming_orders(order_id)` or `list_orders` instead of resending. The order request itself is unchanged. The subscription is closed after 5 minutes without a stock order call and when the server stops.
 - MCP server: fund order tools (`buy_fund`, `sell_fund`, `cancel_fund_order`) return a hint that fund orders are processed at the daily price and should be checked later, not placed again.
 - MCP server: `streaming_orders` takes an optional `order_id` filter.
+- `examples/19_streaming_trades.py`: trade tape streaming and 1-minute candles.
 
 ### Changed
+- Docs: trade tape documented in the `TradeUpdate` docstring and `tests/docs/models.md` (one event per trade; earlier trades of the day arrive first and out of order; `last_updated` is `HHMMSS` in UTC with no date); example numbering fixed in 16 to 18.
 - The profile ID is now looked up once and cached for the session. `buy()`/`sell()`/`place_order()` no longer call buying power on every order. In real mode it is read from buying power, with the embedded-trading balance endpoint as the fallback. In simulation mode it is read from the balance endpoint, with buying power as the fallback.
 - The `profile_id_balance_failed` warning now includes the HTTP status and the server's message (first 200 characters).
 - A rejected API key ("The API key is invalid, expired or revoked") now raises `InvalidCredentials` with a clear message: check the Trading ID (not your account or client number) and the API key, and create a new key if it expired (keys expire 7 days after creation). The token request is not sent again on that client, so the login rate limit is not used up.

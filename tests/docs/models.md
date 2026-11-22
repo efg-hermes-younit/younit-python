@@ -419,6 +419,14 @@ Plain class with `__slots__`, defined in [streaming.py](../src/younit/models/str
 
 A single executed trade tape entry (SecurityTrades stream, COMMAND mode). Delivered to callbacks passed to `client.streaming.subscribe_trades()`.
 
+Trade tape:
+
+- One event per executed trade: price, volume, time, ticket number and side.
+- On subscribe, the day's earlier trades arrive first and out of order, then live trades. Sort by `last_updated`, then `ticket_number`.
+- `last_updated` is an `"HHMMSS"` time string in UTC with no date.
+
+See [`examples/19_streaming_trades.py`](../../examples/19_streaming_trades.py), which builds 1-minute candles from the tape.
+
 Plain class with `__slots__`, defined in [streaming.py](../src/younit/models/streaming.py).
 
 | Field | Type | Description |
@@ -429,7 +437,7 @@ Plain class with `__slots__`, defined in [streaming.py](../src/younit/models/str
 | `ticket_number` | `str \| None` | Exchange trade ticket number. |
 | `price` | `float \| None` | Executed trade price in EGP. |
 | `volume` | `int \| None` | Number of shares in this trade. |
-| `last_updated` | `str \| None` | Timestamp string. |
+| `last_updated` | `str \| None` | Trade time as an `"HHMMSS"` time string in UTC, no date. |
 | `change_from_close` | `float \| None` | Price change vs previous close in EGP. |
 | `change_pct_from_close` | `float \| None` | Percentage change vs previous close. |
 | `transaction_type` | `str \| None` | Buy/sell side indicator. |
