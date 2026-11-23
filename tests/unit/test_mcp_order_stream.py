@@ -405,3 +405,53 @@ class TestStreamingOrdersTool:
         assert result["status_ui"] == "Accepted"
         assert len(streaming.subs) == 1
         assert streaming.max_active == 1
+
+
+class TestOrderToolDescriptions:
+    """Each order tool's description names what it returns, and the result has it."""
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "order_keys"),
+        [
+            ("buy", BUY, {"order_id", "symbol", "status_text", "filled_quantity"}),
+            ("sell", BUY, {"order_id", "symbol", "status_text", "filled_quantity"}),
+            ("amend_order", {"order_id": ORDER_ID, "qty": 20}, {"success", "order_id"}),
+            ("cancel_order", {"order_id": ORDER_ID}, {"success", "order_id"}),
+        ],
+    )
+    def test_stock_tools_describe_live_status(
+        self, client: StubClient, tool: str, arguments: dict[str, Any], order_keys: set[str]
+    ) -> None:
+        description = " ".join(_description(tool).split())
+        for text in ("live_status", "streaming_orders(order_id=...)", "list_orders", "hint"):
+            assert text in description, (tool, text)
+        result = _call(tool, arguments)
+        assert order_keys | {"live_status", "hint"} <= set(result)
+        for key in order_keys:
+            assert key in description, (tool, key)
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "order_keys"),
+        [
+            ("buy_fund", {"fund_id": 7, "qty": 10, "price": 5.0}, {"order_id", "fund_id"}),
+            ("sell_fund", {"fund_id": 7, "qty": 10, "price": 5.0}, {"order_id", "fund_id"}),
+            ("cancel_fund_order", {"order_id": 2001}, {"success", "order_id"}),
+        ],
+    )
+    def test_fund_tools_describe_the_hint(
+        self, client: StubClient, tool: str, arguments: dict[str, Any], order_keys: set[str]
+    ) -> None:
+        description = " ".join(_description(tool).split())
+        for text in ("hint", "daily price", "list_orders", "do not place the order again"):
+            assert text in description, (tool, text)
+        assert "live_status" not in description
+        result = _call(tool, arguments)
+        assert order_keys | {"hint"} <= set(result)
+        for key in order_keys:
+            assert key in description, (tool, key)
+
+
+def _description(tool: str) -> str:
+    registered = mcp_server.app._tool_manager.get_tool(tool)
+    assert registered is not None
+    return registered.description

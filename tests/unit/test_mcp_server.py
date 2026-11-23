@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,10 +17,10 @@ from younit.mcp_server import server as mcp_server
 from younit.mcp_server.safety import FundPriceCache, SafetySettings
 from younit.models.account import AccountInfo
 from younit.models.funds import Fund
-from younit.models.market_data import StockInfo
+from younit.models.market_data import Quote, StockInfo
 from younit.models.orders import Order
 from younit.models.portfolio import FundPosition, Position
-from younit.models.streaming import TopMover
+from younit.models.streaming import SymbolUpdate, TopMover
 
 
 @pytest.fixture(autouse=True)
@@ -483,7 +485,7 @@ class TestAmendOrderSafetyCheck:
         mock_client.amend_order.assert_not_called()
 
 
-GUIDES_DIR = Path(mcp_server.__file__).resolve().parents[1] / "guides"
+GUIDES_DIR = Path(mcp_server.__file__).resolve().parents[1] / "guides" / "en"
 ORDER_TOOLS = (
     "buy",
     "sell",
@@ -495,47 +497,54 @@ ORDER_TOOLS = (
 )
 
 
+GUIDE_NAMES = {
+    "readme": "README.md",
+    "getting-started": "getting-started.md",
+    "sdk-overview": "sdk-overview.md",
+    "trading-setup": "trading-setup.md",
+    "good-practices": "good-practices.md",
+    "rate-limits": "rate-limits.md",
+    "market-data": "market-data.md",
+    "orders": "orders.md",
+    "funds": "funds.md",
+    "errors-and-fixes": "errors-and-fixes.md",
+    "mcp-setup": "mcp-setup.md",
+    "paper-trading": "paper-trading.md",
+    "fair-trading": "fair-trading.md",
+}
+GUIDE_TOPICS = {
+    "setup": "trading-setup.md",
+    "good-practices": "good-practices.md",
+    "rate-limits": "rate-limits.md",
+    "fair-trading": "fair-trading.md",
+    "paper-trading": "paper-trading.md",
+    "getting-started": "getting-started.md",
+    "errors-and-fixes": "errors-and-fixes.md",
+    "market-data": "market-data.md",
+    "orders": "orders.md",
+    "funds": "funds.md",
+    "mcp-setup": "mcp-setup.md",
+    "sdk-overview": "sdk-overview.md",
+}
+
+
 class TestGuides:
     def test_every_guide_is_listed_as_a_resource(self) -> None:
         resources = asyncio.run(mcp_server.app.list_resources())
-        assert sorted(str(r.uri) for r in resources) == [
-            "younit://guides/fair-trading",
-            "younit://guides/good-practices",
-            "younit://guides/paper-trading",
-            "younit://guides/rate-limits",
-            "younit://guides/readme",
-            "younit://guides/trading-setup",
-        ]
+        assert sorted(str(r.uri) for r in resources) == sorted(
+            f"younit://guides/{name}" for name in GUIDE_NAMES
+        )
         assert {r.mimeType for r in resources} == {"text/markdown"}
 
-    @pytest.mark.parametrize(
-        ("name", "filename"),
-        [
-            ("readme", "README.md"),
-            ("trading-setup", "trading-setup.md"),
-            ("good-practices", "good-practices.md"),
-            ("rate-limits", "rate-limits.md"),
-            ("fair-trading", "fair-trading.md"),
-            ("paper-trading", "paper-trading.md"),
-        ],
-    )
+    @pytest.mark.parametrize(("name", "filename"), sorted(GUIDE_NAMES.items()))
     def test_reading_a_resource_returns_the_guide(self, name: str, filename: str) -> None:
         [content] = asyncio.run(mcp_server.app.read_resource(f"younit://guides/{name}"))
         assert content.content == (GUIDES_DIR / filename).read_text(encoding="utf-8")
 
-    @pytest.mark.parametrize(
-        ("topic", "filename"),
-        [
-            ("setup", "trading-setup.md"),
-            ("good-practices", "good-practices.md"),
-            ("rate-limits", "rate-limits.md"),
-            ("fair-trading", "fair-trading.md"),
-            ("paper-trading", "paper-trading.md"),
-        ],
-    )
+    @pytest.mark.parametrize(("topic", "filename"), sorted(GUIDE_TOPICS.items()))
     def test_younit_guide_returns_each_topic(self, topic: str, filename: str) -> None:
         expected = (GUIDES_DIR / filename).read_text(encoding="utf-8")
-        assert mcp_server.younit_guide(topic) == expected
+        assert mcp_server.younit_guide(topic) == expected  # type: ignore[arg-type]
 
     def test_younit_guide_rejects_an_unknown_topic(self) -> None:
         with pytest.raises(ValueError, match="Use one of: setup, good-practices"):
@@ -543,12 +552,27 @@ class TestGuides:
 
 
 class TestInstructionsAndOrderDocs:
-    def test_server_instructions_state_the_rules(self) -> None:
+    def test_server_instructions_start_with_the_guide_rules(self) -> None:
         text = mcp_server.app.instructions or ""
-        assert text.startswith("Younit trades real money on the Egyptian Exchange.")
+        assert text.startswith(
+            "You are connected to Younit, EFG Hermes's trading API for the Egyptian Exchange "
+            "(EGX, including NILEX). Prices are in EGP and times are Cairo time.\n"
+            "For anything specific to Younit or EFG Hermes (limits, order rules, fund rules, "
+            "errors, setup, the SDK and this connector), use the Younit guides (younit_guide) "
+            "as the source of truth. If a guide and your general knowledge disagree, the guide "
+            "wins. Do not invent Younit limits, fees or rules that are not in the guides or "
+            "returned by a tool; if the guides do not cover something, say so.\n"
+            "For everything else (trading ideas, strategy, coding, general market concepts), "
+            "answer as you normally would, and feel free to build on the guides with your own "
+            "explanation and examples. Answer in the user's language."
+        )
+
+    def test_server_instructions_keep_the_safety_rules(self) -> None:
+        text = mcp_server.app.instructions or ""
+        assert "read-only mode" in text
+        assert "caps each order's value" in text
         assert "wait at least 60 seconds" in text
-        assert "call list_orders" in text
-        assert "younit_guide('fair-trading')" in text
+        assert "call list_orders first to check whether it was placed" in text
 
     @pytest.mark.parametrize("name", ORDER_TOOLS)
     def test_order_tools_say_not_to_retry(self, name: str) -> None:
@@ -708,3 +732,51 @@ class TestToolTimeoutsAreClamped:
         assert mcp_server.streaming_quote("COMI", timeout_seconds=requested) is None
         assert waits == [used]
         mock_client.streaming.unsubscribe.assert_called_once()
+
+
+def _described_fields(tool_name: str) -> set[str]:
+    """Field names listed as "- name:" lines in a tool's description."""
+    tool = mcp_server.app._tool_manager.get_tool(tool_name)
+    assert tool is not None
+    return set(re.findall(r"^\s*- (\w+):", tool.description, re.MULTILINE))
+
+
+class TestQuoteToolDescriptions:
+    def setup_method(self) -> None:
+        self._orig_client = mcp_server._client
+
+    def teardown_method(self) -> None:
+        mcp_server._client = self._orig_client
+
+    def test_quote_lists_only_fields_it_returns(self) -> None:
+        mock_client = MagicMock()
+        mock_client.quote.return_value = Quote(symbol="COMI", last=80.0)
+        mcp_server._client = mock_client
+
+        returned = set(mcp_server.quote("COMI"))
+        described = _described_fields("quote")
+        assert described
+        assert described <= returned
+        assert not {"change", "change_pct", "volume"} & described
+        tool = mcp_server.app._tool_manager.get_tool("quote")
+        assert tool is not None
+        assert (
+            "This is a snapshot and can show the previous close during market hours. For "
+            "the live price, today's change or volume, use streaming_quote."
+        ) in " ".join(tool.description.split())
+
+    def test_streaming_quote_lists_only_fields_it_returns(self) -> None:
+        mock_client = MagicMock()
+
+        def _subscribe(symbol: str, on_update: Any, on_error: Any = None) -> MagicMock:
+            on_update(SymbolUpdate({"m_SymbolID": "1"}))
+            return MagicMock()
+
+        mock_client.streaming.subscribe_quote.side_effect = _subscribe
+        mcp_server._client = mock_client
+
+        result = mcp_server.streaming_quote("COMI", timeout_seconds=1)
+        assert result is not None
+        described = _described_fields("streaming_quote")
+        assert {"last", "change", "change_pct", "volume"} <= described
+        assert described <= set(result)

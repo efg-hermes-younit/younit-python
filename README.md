@@ -53,7 +53,7 @@ uv sync
 - Your first order enrolls the computer, with one Windows administrator prompt.
 - API keys expire 7 days after you create them.
 - Keep one `Client` open in your program; do not create a `Client` inside a loop.
-- Guides: [trading setup](src/younit/guides/trading-setup.md), [good practices](src/younit/guides/good-practices.md), [rate limits](src/younit/guides/rate-limits.md), [Younit Fair Trading Guide](src/younit/guides/fair-trading.md), [paper trading](src/younit/guides/paper-trading.md).
+- Guides: [all guides](src/younit/guides/en/README.md), including [getting started](src/younit/guides/en/getting-started.md), [SDK overview](src/younit/guides/en/sdk-overview.md), [trading setup](src/younit/guides/en/trading-setup.md), [good practices](src/younit/guides/en/good-practices.md), [rate limits](src/younit/guides/en/rate-limits.md), [Younit Fair Trading Guide](src/younit/guides/en/fair-trading.md), [paper trading](src/younit/guides/en/paper-trading.md).
 
 ## Credentials
 

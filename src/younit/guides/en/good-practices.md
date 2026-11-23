@@ -59,8 +59,8 @@ The limit is 20 orders per minute and 4 per second, and amends and cancels count
 ```python
 import time
 
-for order in planned_orders:
-    client.buy_limit(order.symbol, order.qty, order.price)
+for plan in planned_orders:
+    client.buy_limit(plan.symbol, plan.qty, plan.price)
     time.sleep(3)  # about 20 per minute at most
 ```
 

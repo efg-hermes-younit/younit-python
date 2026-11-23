@@ -95,8 +95,7 @@ Do not retry immediately in a loop. Instant retries keep the block going.
 
 ## Things that are easy to miss
 
-- **Limits are per account.** Two scripts, or a script and the MCP server, running on the same account share the same limits.
-- **Shared networks.** During the launch period, limits are also applied per network address. People trading from the same office or home network can share limits. If you are blocked without having sent much, this is the likely reason.
+- **Limits are counted per network address for now.** Everything sent from the same internet connection shares the limits: two scripts, a script and the AI connector, or different people on the same office or home network. If you are blocked without having sent much, this is the likely reason. Counting per account is planned.
 - **Refused requests count.** A request the server rejects (wrong price, unknown order) still counts toward the limit.
 - **Per second matters too.** Twenty orders sent in one burst break the 4 per second limit even though they are within 20 per minute. Spread them out.
 

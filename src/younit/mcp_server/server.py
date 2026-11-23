@@ -58,17 +58,31 @@ from younit.models.streaming import OrderUpdate, Subscription, SymbolUpdate
 # Server and state initialisation
 # ---------------------------------------------------------------------------
 
-INSTRUCTIONS = (
-    "Younit trades real money on the Egyptian Exchange. Limits per account: orders 20 per "
-    "minute and 4 per second (amends and cancels count); reads 200 per minute; heavy reads "
-    "20 per minute each. If a tool reports rate limited, wait at least 60 seconds and do not "
-    "retry in a loop. Never retry an order tool that timed out or failed: call list_orders "
-    "first to check whether it was placed. Read younit_guide('fair-trading') before placing "
-    "orders for a strategy. Stock order tools report the status from the live order stream. "
-    "If the status is unknown, check with streaming_orders(order_id) or list_orders; never "
-    "resend an order to find out. Fund orders are processed at the daily price; check them "
-    "later with list_orders."
+GUIDE_INSTRUCTIONS = (
+    "You are connected to Younit, EFG Hermes's trading API for the Egyptian Exchange (EGX, "
+    "including NILEX). Prices are in EGP and times are Cairo time.\n"
+    "For anything specific to Younit or EFG Hermes (limits, order rules, fund rules, errors, "
+    "setup, the SDK and this connector), use the Younit guides (younit_guide) as the source "
+    "of truth. If a guide and your general knowledge disagree, the guide wins. Do not invent "
+    "Younit limits, fees or rules that are not in the guides or returned by a tool; if the "
+    "guides do not cover something, say so.\n"
+    "For everything else (trading ideas, strategy, coding, general market concepts), answer "
+    "as you normally would, and feel free to build on the guides with your own explanation "
+    "and examples. Answer in the user's language."
 )
+SAFETY_INSTRUCTIONS = (
+    "Orders use real money. Order tools exist only when read-only mode is off, and the server "
+    "caps each order's value and the number of orders per day; get_safety_settings shows the "
+    "current settings. Limits per account: orders 20 per minute and 4 per second (amends and "
+    "cancels count); reads 200 per minute; heavy reads 20 per minute each. If a tool reports "
+    "rate limited, wait at least 60 seconds and do not retry in a loop. Never retry an order "
+    "tool that timed out or failed: call list_orders first to check whether it was placed. "
+    "Stock order tools report the status from the live order stream. If the status is "
+    "unknown, check with streaming_orders(order_id) or list_orders; never resend an order to "
+    "find out. Fund orders are processed at the daily price; check them later with "
+    "list_orders."
+)
+INSTRUCTIONS = f"{GUIDE_INSTRUCTIONS}\n{SAFETY_INSTRUCTIONS}"
 RATE_LIMITED_MESSAGE = (
     "Rate limited by Younit. Wait at least 60 seconds before the next call; "
     "do not retry immediately."
@@ -441,10 +455,10 @@ def _with_live_status(
 def quote(symbol: str) -> dict[str, Any]:
     """Get the current price snapshot for an EGX-listed stock.
 
-    Use this to get the market price, allowed order price range
-    (min/max prices in EGP), and trading flags before placing an order.
-    During market hours "last" can still be the previous close; for the live
-    price use streaming_quote.
+    Use this to get the price, the allowed order price range (min/max prices in
+    EGP) and trading flags before placing an order.
+    This is a snapshot and can show the previous close during market hours.
+    For the live price, today's change or volume, use streaming_quote.
 
     Args:
         symbol: EGX ticker code (e.g. "COMI" for Commercial International Bank,
@@ -452,15 +466,16 @@ def quote(symbol: str) -> dict[str, Any]:
 
     Returns:
         Dict with:
+        - stock_id: Internal stock identifier
         - symbol: Ticker code
-        - last: Last traded price in EGP
+        - name: Stock name
+        - last: Last price in EGP (can be the previous close during market hours)
         - min_price: Minimum allowed limit order price in EGP
         - max_price: Maximum allowed limit order price in EGP
-        - change: Price change from previous close in EGP
-        - change_pct: Price change as percentage
-        - volume: Number of shares traded today
         - is_intraday: True if T+0 intraday trading is supported
         - is_tplus1: True if settlement is T+1
+        - market_id: Market identifier (1 = EGX, 18 = NILEX)
+        - market_name: "EGX" or "NILEX"
     """
     return _get_client().quote(symbol).model_dump()
 
@@ -575,26 +590,58 @@ def list_orders(market_id: int = 1) -> list[dict[str, Any]]:
 # Guides (MCP resources and the younit_guide tool)
 # ---------------------------------------------------------------------------
 
+# Every guide, served as younit://guides/<name>; files live in younit/guides/en/.
+GUIDE_LANGUAGE = "en"
 GUIDE_FILES: dict[str, str] = {
     "readme": "README.md",
+    "getting-started": "getting-started.md",
+    "sdk-overview": "sdk-overview.md",
     "trading-setup": "trading-setup.md",
     "good-practices": "good-practices.md",
     "rate-limits": "rate-limits.md",
-    "fair-trading": "fair-trading.md",
+    "market-data": "market-data.md",
+    "orders": "orders.md",
+    "funds": "funds.md",
+    "errors-and-fixes": "errors-and-fixes.md",
+    "mcp-setup": "mcp-setup.md",
     "paper-trading": "paper-trading.md",
+    "fair-trading": "fair-trading.md",
 }
+# younit_guide topics; keep in step with the Literal on younit_guide().
 GUIDE_TOPICS: dict[str, str] = {
     "setup": "trading-setup.md",
     "good-practices": "good-practices.md",
     "rate-limits": "rate-limits.md",
     "fair-trading": "fair-trading.md",
     "paper-trading": "paper-trading.md",
+    "getting-started": "getting-started.md",
+    "errors-and-fixes": "errors-and-fixes.md",
+    "market-data": "market-data.md",
+    "orders": "orders.md",
+    "funds": "funds.md",
+    "mcp-setup": "mcp-setup.md",
+    "sdk-overview": "sdk-overview.md",
 }
+GuideTopic = Literal[
+    "setup",
+    "good-practices",
+    "rate-limits",
+    "fair-trading",
+    "paper-trading",
+    "getting-started",
+    "errors-and-fixes",
+    "market-data",
+    "orders",
+    "funds",
+    "mcp-setup",
+    "sdk-overview",
+]
 
 
 def _read_guide(filename: str) -> str:
     """Read a guide shipped in the package (works from an installed wheel)."""
-    return resources.files("younit").joinpath("guides", filename).read_text(encoding="utf-8")
+    guides = resources.files("younit").joinpath("guides", GUIDE_LANGUAGE)
+    return guides.joinpath(filename).read_text(encoding="utf-8")
 
 
 def _guide_reader(filename: str) -> Callable[[], str]:
@@ -618,18 +665,17 @@ _register_guide_resources()
 
 
 @_tool()
-def younit_guide(
-    topic: Literal["setup", "good-practices", "rate-limits", "fair-trading", "paper-trading"],
-) -> str:
+def younit_guide(topic: GuideTopic) -> str:
     """Return a Younit guide as Markdown text (read-only).
 
-    Read "fair-trading" before placing orders for a strategy, and "rate-limits"
-    before running anything that calls tools in a loop.
+    The guides are the source of truth for Younit limits, order and fund rules,
+    errors, setup, the SDK and this connector.
 
     Args:
-        topic: One of "setup" (enrolling the computer, error messages),
-            "good-practices", "rate-limits", "fair-trading", or any other
-            topic listed in this tool's input schema.
+        topic: "getting-started", "sdk-overview", "setup" (enrolling the computer),
+            "good-practices", "rate-limits", "market-data", "orders", "funds",
+            "errors-and-fixes", "mcp-setup", "fair-trading", or any other topic
+            listed in this tool's input schema.
     """
     filename = GUIDE_TOPICS.get(topic)
     if filename is None:
@@ -1015,8 +1061,23 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
             is illiquid.
 
     Returns:
-        Dict with live price data (symbol, last, bid, ask, volume, change_pct, etc.)
-        or null if no update was received within the timeout.
+        Dict with the live update, or null if no update was received within the
+        timeout. Main fields:
+        - symbol: Ticker code
+        - last: Last traded price in EGP
+        - change: Price change from the previous close in EGP
+        - change_pct: Price change from the previous close in percent
+        - volume: Shares traded today
+        - value: Value traded today in EGP
+        - trades_count: Number of trades today
+        - bid: Best bid price in EGP
+        - ask: Best ask price in EGP
+        - open: Today's opening price in EGP
+        - high: Today's high in EGP
+        - low: Today's low in EGP
+        - close: Previous close in EGP
+        - last_updated: Time of the update
+        Fields the feed did not send in this update are null.
     """
     client = _get_client()
     event: threading.Event = threading.Event()
@@ -1116,8 +1177,16 @@ def _register_write_tools() -> None:
                 allowed range (see quote()).
 
         Returns:
-            Dict with order details: stock_id, operation_type, quantity (shares),
-            price (EGP), is_market_price.
+            Dict with the order: order_id, symbol, stock_id, operation_type,
+            quantity (shares), price (EGP), is_market_price, filled_quantity and
+            status_text (the status read right after placing, or "Placed; status
+            unknown, check list_orders"), plus:
+            - live_status: the order's status from the live order stream
+              ({status_ui, executed_quantity, quantity}), or "unknown" if no
+              update arrived within 8 seconds.
+            - hint (only when live_status is "unknown"): check with
+              streaming_orders(order_id=...) or list_orders; do not place the
+              order again.
 
         Raises error if:
         - Ticker not found
@@ -1171,8 +1240,16 @@ def _register_write_tools() -> None:
                 exchange will reject the order.
 
         Returns:
-            Dict with order details: stock_id, operation_type, quantity (shares),
-            price (EGP), is_market_price.
+            Dict with the order: order_id, symbol, stock_id, operation_type,
+            quantity (shares), price (EGP), is_market_price, filled_quantity and
+            status_text (the status read right after placing, or "Placed; status
+            unknown, check list_orders"), plus:
+            - live_status: the order's status from the live order stream
+              ({status_ui, executed_quantity, quantity}), or "unknown" if no
+              update arrived within 8 seconds.
+            - hint (only when live_status is "unknown"): check with
+              streaming_orders(order_id=...) or list_orders; do not place the
+              order again.
         """
         safety = _get_safety()
         client = _get_client()
@@ -1205,7 +1282,11 @@ def _register_write_tools() -> None:
             is_ipo_fund: True if this is an IPO fund subscription. Default False.
 
         Returns:
-            Dict with order details: fund_id, operation_type, quantity (units), price.
+            Dict with the order: order_id, fund_id, operation_type, quantity
+            (units) and price, plus:
+            - hint: fund orders are processed at the fund's daily price, not
+              instantly; check the status later with list_orders or the fund
+              order history and do not place the order again.
         """
         safety = _get_safety()
         client = _get_client()
@@ -1234,7 +1315,11 @@ def _register_write_tools() -> None:
             price: Order price in EGP — use the position's current market_price.
 
         Returns:
-            Dict with order details: fund_id, operation_type, quantity (units), price.
+            Dict with the order: order_id, fund_id, operation_type, quantity
+            (units) and price, plus:
+            - hint: fund orders are processed at the fund's daily price, not
+              instantly; check the status later with list_orders or the fund
+              order history and do not place the order again.
         """
         safety = _get_safety()
         client = _get_client()
@@ -1257,7 +1342,14 @@ def _register_write_tools() -> None:
                 Get this from the response of buy(), sell(), or get_order().
 
         Returns:
-            Dict with {"success": true} if the cancellation was accepted.
+            Dict with success (true if the cancellation was accepted) and
+            order_id, plus:
+            - live_status: the order's status from the live order stream
+              ({status_ui, executed_quantity, quantity}), or "unknown" if no
+              update arrived within 8 seconds.
+            - hint (only when live_status is "unknown"): check with
+              streaming_orders(order_id=...) or list_orders; do not place the
+              order again.
         """
         client = _get_client()
         stream_up, sent_after = _start_order_stream(client)
@@ -1282,7 +1374,11 @@ def _register_write_tools() -> None:
                 Get this from the response of buy_fund() or sell_fund().
 
         Returns:
-            Dict with {"success": true} if the cancellation was accepted.
+            Dict with success (true if the cancellation was accepted) and
+            order_id, plus:
+            - hint: fund orders are processed at the fund's daily price, not
+              instantly; check the status later with list_orders or the fund
+              order history and do not place the order again.
         """
         success = _get_client().cancel_fund_order(order_id)
         return _mark_paper({"success": success, "order_id": order_id, "hint": FUND_ORDER_HINT})
@@ -1313,7 +1409,14 @@ def _register_write_tools() -> None:
             price: New limit price in EGP. If omitted, keeps the current price.
 
         Returns:
-            Dict with {"success": true} if the amendment was accepted.
+            Dict with success (true if the amendment was accepted) and order_id,
+            plus:
+            - live_status: the order's status from the live order stream
+              ({status_ui, executed_quantity, quantity}), or "unknown" if no
+              update arrived within 8 seconds.
+            - hint (only when live_status is "unknown"): check with
+              streaming_orders(order_id=...) or list_orders; do not place the
+              order again.
         """
         if qty is None and price is None:
             return _mark_paper(

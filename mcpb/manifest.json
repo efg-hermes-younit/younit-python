@@ -13,13 +13,20 @@
     "entry_point": "server/main.py",
     "mcp_config": {
       "command": "uv",
-      "args": ["run", "--directory", "${__dirname}", "server/main.py"],
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "server/main.py"
+      ],
       "env": {
         "TRADING_ID": "${user_config.trading_id}",
         "API_KEY": "${user_config.api_key}",
         "EFG_MCP_READONLY": "${user_config.readonly}",
         "EFG_MCP_MAX_ORDER_VALUE_EGP": "${user_config.max_order_value_egp}",
-        "EFG_MCP_MAX_DAILY_ORDERS": "${user_config.max_daily_orders}"
+        "EFG_MCP_MAX_DAILY_ORDERS": "${user_config.max_daily_orders}",
+        "EFG_PAPER_TRADING": "${user_config.paper_trading}",
+        "EFG_PAPER_CASH": "${user_config.paper_cash}"
       }
     }
   },
@@ -58,14 +65,36 @@
       "required": false,
       "default": 100,
       "min": 0
+    },
+    "paper_trading": {
+      "type": "boolean",
+      "title": "Paper trading",
+      "description": "Practise with a local paper account: real market data, but orders, cash and positions are simulated on this computer by Younit's own rules and no order is ever sent. Fills can differ from the real market.",
+      "default": false
+    },
+    "paper_cash": {
+      "type": "number",
+      "title": "Paper starting cash (EGP)",
+      "description": "Starting cash for a new paper account. Used only when paper trading is on.",
+      "required": false,
+      "default": 500000,
+      "min": 1
     }
   },
   "compatibility": {
-    "platforms": ["darwin", "linux", "win32"],
+    "platforms": [
+      "win32"
+    ],
     "runtimes": {
       "python": ">=3.11"
     }
   },
-  "keywords": ["younit", "trading", "egx", "egypt", "market-data"],
+  "keywords": [
+    "younit",
+    "trading",
+    "egx",
+    "egypt",
+    "market-data"
+  ],
   "license": "Apache-2.0"
 }
