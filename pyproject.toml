@@ -59,6 +59,7 @@ ai-demo = [
 
 [project.scripts]
 younit-mcp = "younit.mcp_server.server:main"
+younit-paper = "younit.paper.engine:main"
 
 [project.urls]
 Homepage = "https://github.com/efg-hermes-younit/younit-python"

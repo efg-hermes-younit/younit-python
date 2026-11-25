@@ -8,8 +8,10 @@ order endpoints.
 Work happens only inside calls: at the start of every call the broker
 takes the account's file lock, reloads ``state.json`` (another program may
 have changed it), expires finished DAY/GTD orders, fills resting limit
-orders whose price was crossed, and executes due fund orders. There are no
-background threads.
+orders whose price was crossed, and executes due fund orders. The broker
+starts no threads; the paper engine (:mod:`younit.paper.engine`) watches
+streamed prices and calls :meth:`PaperBroker.on_price` and
+:meth:`PaperBroker.sync` from outside.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import date, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from younit.enums import OperationType
@@ -166,6 +169,8 @@ class PaperBroker:
         self._listeners: list[Subscription] = []
         self._quotes: dict[tuple[str, int], tuple[float, Quote]] = {}
         self._funds_cache: tuple[float, dict[int, Fund]] | None = None
+        # History lines written by the current call (fills, expiries, fund executions).
+        self._finished: list[dict[str, Any]] = []
 
         now = self._clock()
         with self._lock, store.locked():
@@ -189,6 +194,83 @@ class PaperBroker:
             session=MarketSession(lambda timeout: client.market_status(timeout=timeout)),
             default_market_id=settings.default_market_id,
         )
+
+    @property
+    def account_dir(self) -> Path:
+        """The paper account's folder (``paper/<trading_id>``)."""
+        return self._store.directory
+
+    # ------------------------------------------------------------------
+    # Paper engine hooks (see younit.paper.engine)
+    # ------------------------------------------------------------------
+
+    def market_open(self) -> bool:
+        """Whether paper orders can trade now (may read the market status stream)."""
+        return self._session.is_open(self._clock())
+
+    def active_orders(self) -> list[dict[str, Any]]:
+        """Copies of the Open and Pending orders in ``state.json`` (no network call)."""
+        with self._lock, self._store.locked():
+            self._reload()
+            if self._dirty:
+                self._store.save(self._state)
+                self._dirty = False
+            return [dict(o) for o in self._sorted_orders() if o["status"] in _ACTIVE]
+
+    def sync(self, *, rest_quotes: bool = True) -> list[dict[str, Any]]:
+        """Run the normal sync now: expiry, resting fills, due fund orders.
+
+        Args:
+            rest_quotes: Check resting limit orders against the REST quote. The
+                paper engine passes False while its price stream is connected
+                (streamed prices fill them) and True only while it is down.
+
+        Returns:
+            The history lines it wrote, oldest first.
+        """
+        return self._call(lambda now, events: list(self._finished), rest_quotes=rest_quotes)
+
+    def on_price(self, symbol: str, market_id: int, last: float | None) -> list[dict[str, Any]]:
+        """Fill resting limit orders on ``symbol`` that a streamed ``last`` price crosses.
+
+        Same rules, fees and history as any other fill, at the limit price. The
+        market check runs before the lock (it may read the market status stream);
+        nothing under the lock makes a network call: no REST quote, no fund list.
+
+        Returns:
+            The history lines of the fills, oldest first.
+        """
+        if last is None or not math.isfinite(last) or last <= 0:
+            return []
+        now = self._clock()
+        if not self._session.is_open(now):
+            return []
+        today = now.astimezone(CAIRO_TZ).date()
+        events: list[dict[str, str | None]] = []
+        try:
+            with self._lock, self._store.locked():
+                self._reload()
+                self._finished = []
+                try:
+                    self._drop_old_orders(now)
+                    for order in self._sorted_orders():
+                        if (
+                            order["kind"] == "stock"
+                            and order["status"] == OPEN
+                            and order["symbol"] == symbol
+                            and order["market_id"] == market_id
+                            # Not yet expired by the 30 s sync: never fill after its last day.
+                            and self._last_session_day(order) >= today
+                            and self._crosses(order, last)
+                        ):
+                            self._fill_stock(order, float(order["price"]), now, events)
+                    return list(self._finished)
+                finally:
+                    if self._dirty:
+                        self._store.save(self._state)
+                        self._dirty = False
+        finally:
+            self._dispatch(events)
 
     # ------------------------------------------------------------------
     # Orders
@@ -505,15 +587,21 @@ class PaperBroker:
     # Call wrapper: lock, reload, sync, act, save; push events after the lock
     # ------------------------------------------------------------------
 
-    def _call(self, action: Callable[[datetime, list[dict[str, str | None]]], _T]) -> _T:
+    def _call(
+        self,
+        action: Callable[[datetime, list[dict[str, str | None]]], _T],
+        *,
+        rest_quotes: bool = True,
+    ) -> _T:
         events: list[dict[str, str | None]] = []
         try:
             # Thread lock first, then the file lock: other programs may use this account.
             with self._lock, self._store.locked():
                 now = self._clock()
                 self._reload()
+                self._finished = []
                 try:
-                    self._sync(now, events)
+                    self._sync(now, events, rest_quotes=rest_quotes)
                     return action(now, events)
                 finally:
                     if self._dirty:
@@ -535,10 +623,13 @@ class PaperBroker:
         self._state = loaded
         self._dirty = False
 
-    def _sync(self, now: datetime, events: list[dict[str, str | None]]) -> None:
+    def _sync(
+        self, now: datetime, events: list[dict[str, str | None]], *, rest_quotes: bool = True
+    ) -> None:
         self._drop_old_orders(now)
         self._expire_orders(now, events)
-        self._fill_resting(now, events)
+        if rest_quotes:
+            self._fill_resting(now, events)
         self._execute_funds(now, events)
 
     def _drop_old_orders(self, now: datetime) -> None:
@@ -1194,6 +1285,7 @@ class PaperBroker:
         if extra:
             line.update(extra)
         self._store.append_history(line, now)
+        self._finished.append(line)
         events.append(self._event(order, "UPDATE"))
 
     def _sorted_orders(self) -> list[dict[str, Any]]:

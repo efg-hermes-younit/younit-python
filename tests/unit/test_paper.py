@@ -8,6 +8,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -31,6 +34,8 @@ from younit.models.streaming import OrderUpdate
 from younit.paper import FeeModel, PaperAccountBusy, PaperTradingGuardError
 from younit.paper import session as session_module
 from younit.paper.broker import PaperBroker
+from younit.paper.engine import EngineAlreadyRunning, PaperEngine
+from younit.paper.engine import main as engine_main
 from younit.paper.funds import FundRules
 from younit.paper.session import MarketSession
 from younit.paper.store import PaperStore
@@ -765,6 +770,261 @@ class TestSharedAccount:
         assert state["positions"]["101"]["quantity"] == 2 * per_process
         assert state["cash"] == pytest.approx(100_000 - 2 * per_process * 102)
         assert state["next_order_id"] == -2 * per_process - 1
+
+
+# ---------------------------------------------------------------------------
+# Paper engine (fake stream, fake clocks)
+# ---------------------------------------------------------------------------
+
+
+class FakeStream:
+    """Stand-in for the quote stream: one callback per stock ID."""
+
+    def __init__(self) -> None:
+        self.subs: dict[int, tuple[object, Callable[[float], None]]] = {}
+        self.connected = True
+        self.resets = 0
+        self.fail = False
+
+    def subscribe(self, stock_id: int, on_last: Callable[[float], None]) -> object:
+        if self.fail:
+            raise ConnectionError("stream down")
+        handle = object()
+        self.subs[stock_id] = (handle, on_last)
+        return handle
+
+    def unsubscribe(self, handle: object) -> None:
+        self.subs = {k: v for k, v in self.subs.items() if v[0] is not handle}
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def reset(self) -> None:
+        self.resets += 1
+        self.subs.clear()
+        self.connected = True
+
+    def push(self, stock_id: int, last: float) -> None:
+        self.subs[stock_id][1](last)
+
+
+class Mono:
+    def __init__(self) -> None:
+        self.value = 1_000.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+def make_engine(
+    broker: PaperBroker, stream: FakeStream, mono: Mono, lines: list[str]
+) -> PaperEngine:
+    return PaperEngine(broker, stream, account="acct", out=lines.append, monotonic=mono)
+
+
+def _fills(root: Path) -> list[dict[str, Any]]:
+    if not (root / "acct" / "history.jsonl").is_file():
+        return []
+    return [e for e in _history(root) if e["event"] == "fill"]
+
+
+class TestPaperEngine:
+    def test_a_cross_fills_once_never_twice_without_a_rest_quote(
+        self, broker: PaperBroker, tmp_path: Path
+    ) -> None:
+        order_id = broker.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
+        stream, mono, lines = FakeStream(), Mono(), []
+        engine = make_engine(broker, stream, mono, lines)
+        engine.start()
+        assert set(stream.subs) == {101}
+        assert "1 open orders, watching 1 symbols" in lines[0]
+
+        def no_rest_quote(symbol: str, market_id: int | None) -> Quote:
+            raise AssertionError("on_price must not call the REST quote")
+
+        broker._quote_fn = no_rest_quote
+        stream.push(101, 96.0)  # no cross
+        stream.push(101, 94.0)
+        stream.push(101, 93.0)
+        engine.step()
+
+        filled = [line for line in lines if "Filled" in line]
+        assert len(filled) == 1
+        assert f"Filled {order_id}: Buy 1 COMI at 95.00 EGP" in filled[0]
+        assert len(_fills(tmp_path)) == 1
+        assert broker.get_order(order_id).status_text == "Filled"
+        assert broker.positions()[0].quantity == 1
+        engine.stop()
+
+    def test_no_fill_while_the_market_is_closed(
+        self, broker: PaperBroker, clock: Clock, tmp_path: Path
+    ) -> None:
+        order_id = broker.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
+        stream, mono, lines = FakeStream(), Mono(), []
+        engine = make_engine(broker, stream, mono, lines)
+        engine.start()
+        assert set(stream.subs) == {101}
+
+        clock.now = at(WED, 14, 31)
+        stream.push(101, 90.0)  # arrives after the close
+        mono.value += 10
+        engine.step()
+
+        assert stream.subs == {}
+        assert broker.on_price("COMI", 1, 90.0) == []
+        assert _fills(tmp_path) == []
+        assert not any("Filled" in line for line in lines)
+
+        mono.value += 20  # the 30 s sync is due: the DAY order expires after the close
+        engine.step()
+        assert f"Expired {order_id}: Buy 1 COMI at 95.00 EGP" in lines[-1]
+        assert broker.get_order(order_id).status_text == "Expired"
+        engine.stop()
+
+    def test_run_stops_cleanly_and_releases_the_engine_lock(self, broker: PaperBroker) -> None:
+        stop = threading.Event()
+        lines: list[str] = []
+        engine = PaperEngine(broker, FakeStream(), account="acct", out=lines.append)
+        worker = threading.Thread(target=engine.run, args=(stop,))
+        worker.start()
+        try:
+            for _ in range(100):
+                if lines:
+                    break
+                time.sleep(0.05)
+            assert lines and lines[0].startswith("Paper engine running")
+        finally:
+            stop.set()
+            worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert lines[-1] == "Paper engine stopped."
+        again = PaperEngine(broker, FakeStream(), account="acct", out=lines.append)
+        again.start()
+        again.stop()
+
+    def test_subscriptions_follow_open_orders(self, broker: PaperBroker) -> None:
+        comi = broker.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
+        stream, mono, lines = FakeStream(), Mono(), []
+        engine = make_engine(broker, stream, mono, lines)
+        engine.start()
+        assert set(stream.subs) == {101}
+
+        broker.place_order("HRHO", 1, OperationType.BUY, limit=95.0)
+        engine.step()  # refresh not due yet
+        assert set(stream.subs) == {101}
+        mono.value += 10
+        engine.step()
+        assert set(stream.subs) == {101, 102}
+        assert engine.watched_symbols == ["COMI", "HRHO"]
+
+        broker.cancel_order(comi)
+        mono.value += 10
+        engine.step()
+        assert set(stream.subs) == {102}
+
+        engine.stop()
+        assert stream.subs == {}
+
+    def test_a_second_engine_refuses_to_start(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        first = make_engine(make_broker(tmp_path, clock, market), FakeStream(), Mono(), [])
+        second = make_engine(make_broker(tmp_path, clock, market), FakeStream(), Mono(), [])
+        first.start()
+        with pytest.raises(EngineAlreadyRunning, match="A paper engine is already running"):
+            second.start()
+        first.stop()
+        second.start()
+        second.stop()
+
+    def test_order_from_another_broker_is_picked_up_and_filled(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        engine_broker = make_broker(tmp_path, clock, market)
+        stream, mono, lines = FakeStream(), Mono(), []
+        engine = make_engine(engine_broker, stream, mono, lines)
+        engine.start()
+        assert stream.subs == {}
+
+        script = make_broker(tmp_path, clock, market)
+        order_id = script.place_order("COMI", 2, OperationType.BUY, limit=95.0).order_id
+        stream_before_refresh = set(stream.subs)
+        mono.value += 10
+        engine.step()
+        assert stream_before_refresh == set()
+        assert set(stream.subs) == {101}
+
+        stream.push(101, 95.0)
+        engine.step()
+
+        assert f"Filled {order_id}: Buy 2 COMI at 95.00 EGP" in lines[-1]
+        assert script.get_order(order_id).status_text == "Filled"
+        assert script.positions()[0].quantity == 2
+        assert script.portfolio().total_cash == 100_000 - 190 - 2
+        engine.stop()
+
+    def test_reconnects_and_resubscribes_after_a_disconnect(self, broker: PaperBroker) -> None:
+        broker.place_order("COMI", 1, OperationType.BUY, limit=95.0)
+        stream, mono, lines = FakeStream(), Mono(), []
+        engine = make_engine(broker, stream, mono, lines)
+        engine.start()
+
+        stream.connected = False
+        mono.value += 10
+        engine.step()
+
+        assert stream.resets == 1
+        assert set(stream.subs) == {101}
+        assert any("disconnected" in line for line in lines)
+        assert any("reconnected" in line for line in lines)
+        engine.stop()
+
+    def test_30s_sync_uses_the_rest_quote_only_while_the_stream_is_down(
+        self, broker: PaperBroker, market: Market
+    ) -> None:
+        order_id = broker.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
+        quote_calls: list[str] = []
+
+        def counting_quote(symbol: str, market_id: int | None) -> Quote:
+            quote_calls.append(symbol)
+            return market.quote(symbol, market_id)
+
+        broker._quote_fn = counting_quote
+        stream, mono, lines = FakeStream(), Mono(), []
+        engine = make_engine(broker, stream, mono, lines)
+        engine.start()
+        market.set_last("COMI", 94.0)  # crossed, but not streamed
+        mono.value += 30  # refresh and 30 s sync due, stream connected
+        engine.step()
+        assert quote_calls == []
+        state = json.loads(broker.account_dir.joinpath("state.json").read_text("utf-8"))
+        assert state["orders"][str(order_id)]["status"] == "Open"  # read without an SDK call
+
+        stream.connected = False
+        stream.fail = True  # stays down: resubscribing fails
+        mono.value += 30
+        engine.step()
+        assert quote_calls == ["COMI"]
+        assert f"Filled {order_id}: Buy 1 COMI at 95.00 EGP" in lines[-1]
+        engine.stop()
+
+    def test_command_refuses_to_start_in_live_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)  # no repo .env
+        monkeypatch.setattr(_state, "state_dir", lambda: tmp_path)
+        monkeypatch.setenv("TRADING_ID", conf.FAKE_TRADING_ID)
+        monkeypatch.setenv("API_KEY", conf.FAKE_API_KEY)
+        monkeypatch.setenv("EFG_PAPER_TRADING", "false")
+
+        assert engine_main([]) == 2
+        assert "Paper trading is off" in capsys.readouterr().err
+        assert not respx_mock.calls
+        assert not (tmp_path / "paper").exists()
 
 
 # ---------------------------------------------------------------------------
