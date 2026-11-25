@@ -53,6 +53,7 @@ from younit.mcp_server.safety import (
 )
 from younit.models.funds import Fund
 from younit.models.streaming import OrderUpdate, Subscription, SymbolUpdate
+from younit.paper.engine import BackgroundEngine, ClientQuoteStream, PaperEngine
 
 # ---------------------------------------------------------------------------
 # Server and state initialisation
@@ -115,6 +116,7 @@ _client: Client | None = None
 _safety: SafetySettings | None = None
 _startup_error: str | None = None
 _paper: bool = False
+_paper_engine: BackgroundEngine | None = None
 _order_counter: DailyOrderCounter = DailyOrderCounter()
 # Funds are listed on market 1; fund orders carry no market.
 _FUND_MARKET_ID = 1
@@ -1537,7 +1539,7 @@ def main() -> None:
     Parses transport arguments, initialises the SDK client from environment
     variables, and starts the MCP server.
     """
-    global _client, _safety, _startup_error
+    global _client, _safety, _startup_error, _paper_engine
 
     parser = argparse.ArgumentParser(
         description="Younit Trading API — MCP Server",
@@ -1612,6 +1614,7 @@ directory, environment variables take precedence):
     configure_paper(paper, write_tools)
     if paper:
         print(PAPER_INSTRUCTIONS, file=sys.stderr)
+        _paper_engine = start_paper_engine(_client)
 
     # Start the server. The shared order stream is unsubscribed and the client
     # closed when the server stops, on every path.
@@ -1625,8 +1628,36 @@ directory, environment variables take precedence):
         shutdown()
 
 
+def _stderr_line(text: str) -> None:
+    # stdout carries the MCP protocol on stdio: engine lines go to stderr.
+    print(text, file=sys.stderr, flush=True)
+
+
+def start_paper_engine(client: Client | None) -> BackgroundEngine | None:
+    """Start the paper engine in a background thread (paper trading only).
+
+    If another engine already runs for the account (``uv run younit-paper`` or a
+    second server), the thread only reports it and ends.
+    """
+    if client is None or not client.paper_trading or client._paper is None:
+        return None
+    engine = PaperEngine(
+        client._paper,
+        ClientQuoteStream(client.streaming),
+        account=client._settings.trading_id,
+        out=_stderr_line,
+    )
+    runner = BackgroundEngine(engine, out=_stderr_line)
+    runner.start()
+    return runner
+
+
 def shutdown() -> None:
-    """Unsubscribe the shared order stream, then close the SDK client."""
+    """Stop the paper engine, unsubscribe the shared order stream, then close the client."""
+    global _paper_engine
+    if _paper_engine is not None:
+        _paper_engine.stop()
+        _paper_engine = None
     _order_stream.stop()
     if _client is not None:
         try:

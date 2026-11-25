@@ -30,6 +30,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `examples/19_streaming_trades.py`: trade tape streaming and 1-minute candles.
 - Arabic versions of the main guides in `younit/guides/ar/`: getting started, errors and fixes, and rate limits (the English guides stay the reference).
 - Claude Desktop extension: "Paper trading" and "Paper starting cash (EGP)" settings.
+- Paper engine: `uv run younit-paper` fills paper orders in the background. It follows live prices for every stock with an open paper order and fills a resting limit order at its limit price when the price crosses it (market open only); every 30 seconds it expires DAY/GTD orders after the close and executes due fund orders. It refuses to start unless paper trading is on, and only one engine runs per account (`paper/<trading_id>/.engine.lock`).
+- Background fills in Claude Desktop: in paper mode the MCP server runs the paper engine in a background thread, unless one is already running for the account, and stops it on shutdown.
 - The EFG-signed Windows signer (`younit/_bin/windows-amd64/younit-signer.exe`) is now committed; `.gitignore` keeps the rest of `_bin/` ignored.
 
 ### Changed
@@ -55,6 +57,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - When trading is not available on a computer (no signer for the platform, signer missing, or signer not executable), the error now names the OS, processor and SDK version and asks the user to contact support@younit.io with the message. Market data and account features still work.
 
 ### Fixed
+- Paper trading: two programs using the same paper account (for example Claude Desktop and a script) could overwrite each other's orders, cash and positions, and reuse order IDs. Every change now takes a lock file in the account folder (`paper/<trading_id>/.lock`) and reloads the account first. If another program holds it for more than 30 seconds, the call raises `PaperAccountBusy`. New dependency: `filelock`.
 - The signer is now included in the sdist and the wheel (it was skipped because `_bin/` is git-ignored).
 - Correction to the 0.1.1 note on `EFG_SIMULATION`: the SDK `Client(simulation=True)` works. Only the MCP AI client bridge (`examples/mcp/ai_client`) blocks simulation mode.
 - After an order is accepted, `buy()`/`sell()`/`place_order()` no longer raise if reading its status fails (any SDK error, timeout or network error in the `list_orders` confirmation). They return the order with `status_text = "Placed; status unknown, check list_orders"` and log a warning.

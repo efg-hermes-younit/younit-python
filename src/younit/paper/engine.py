@@ -14,7 +14,8 @@ While it runs:
 - outside market hours it holds no subscriptions and only syncs.
 
 Only one engine runs per account: it holds ``paper/<trading_id>/.engine.lock``
-for its whole life. Ctrl+C stops it cleanly.
+for its whole life. Ctrl+C stops it cleanly. The MCP server runs one in a
+background thread (:class:`BackgroundEngine`) when paper trading is on.
 """
 
 from __future__ import annotations
@@ -363,6 +364,41 @@ class PaperEngine:
             self._prices.put((symbol, market_id, last))
 
         return _put
+
+
+class BackgroundEngine:
+    """Runs a :class:`PaperEngine` in a daemon thread (used by the MCP server).
+
+    If another engine already holds the account's engine lock, it only reports
+    that one is running and the thread ends; that engine fills the orders.
+    """
+
+    def __init__(self, engine: PaperEngine, out: Callable[[str], None] = print) -> None:
+        self._engine = engine
+        self._out = out
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="younit-paper-engine", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self, timeout: float = 10.0) -> None:
+        """Stop the engine (unsubscribe, release the lock) and wait for its thread."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def _run(self) -> None:
+        try:
+            self._engine.run(self._stop)
+        except EngineAlreadyRunning:
+            self._out(f"{ALREADY_RUNNING_MESSAGE} It fills this account's paper orders.")
+        except Exception as exc:
+            _log.error("paper_engine_failed", error=type(exc).__name__)
+            self._out(f"Paper engine stopped after an error ({type(exc).__name__}).")
 
 
 def main(argv: list[str] | None = None) -> int:

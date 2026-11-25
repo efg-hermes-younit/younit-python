@@ -6,16 +6,22 @@ Uses the stub client from the order-safety tests; no network access.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from filelock import FileLock, Timeout
 from mcp.server.fastmcp.exceptions import ToolError
 
 from unit.test_mcp_order_safety import StubClient
+from unit.test_paper import WED, Clock, Market, at, make_broker
 from younit.mcp_server import server as mcp_server
 from younit.mcp_server.safety import DailyOrderCounter, FundPriceCache, SafetySettings
 from younit.models.portfolio import PortfolioSummary
+from younit.paper.engine import ENGINE_LOCK_FILE
 
 
 class PaperStubClient(StubClient):
@@ -115,3 +121,80 @@ class TestPaperReset:
         assert "paper_reset" not in _tools()
         mcp_server.configure_paper(True, True)
         assert "paper_reset" in _tools()
+
+
+# ---------------------------------------------------------------------------
+# Background paper engine
+# ---------------------------------------------------------------------------
+
+
+class _QuietStreaming:
+    """Streaming stand-in: no open orders, so the engine never subscribes."""
+
+    def is_connected(self) -> bool:
+        return False
+
+    def disconnect(self) -> None:
+        pass
+
+
+def _paper_client(tmp_path: Path) -> SimpleNamespace:
+    broker = make_broker(tmp_path, Clock(at(WED, 11)), Market())
+    return SimpleNamespace(
+        paper_trading=True,
+        _paper=broker,
+        streaming=_QuietStreaming(),
+        _settings=SimpleNamespace(trading_id="acct"),
+    )
+
+
+def _wait_for(condition: Callable[[], bool]) -> None:
+    for _ in range(200):
+        if condition():
+            return
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+class TestBackgroundEngine:
+    def test_not_started_outside_paper_mode(self) -> None:
+        assert mcp_server.start_paper_engine(None) is None
+        assert mcp_server.start_paper_engine(SimpleNamespace(paper_trading=False)) is None  # type: ignore[arg-type]
+
+    def test_starts_in_paper_mode_and_shutdown_stops_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        client = _paper_client(tmp_path)
+        monkeypatch.setattr(mcp_server, "_client", None)
+        runner = mcp_server.start_paper_engine(client)  # type: ignore[arg-type]
+        assert runner is not None
+        monkeypatch.setattr(mcp_server, "_paper_engine", runner)
+        _wait_for(lambda: "Paper engine running" in capsys.readouterr().err)
+
+        engine_lock = FileLock(str(tmp_path / "acct" / ENGINE_LOCK_FILE), timeout=0)
+        with pytest.raises(Timeout):
+            engine_lock.acquire()
+
+        mcp_server.shutdown()
+        assert not runner.is_alive()
+        assert mcp_server._paper_engine is None
+        assert capsys.readouterr().out == ""  # nothing on the MCP protocol stream
+        engine_lock.acquire()
+        engine_lock.release()
+
+    def test_only_reports_when_another_engine_runs(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        client = _paper_client(tmp_path)
+        engine_lock = FileLock(str(tmp_path / "acct" / ENGINE_LOCK_FILE), timeout=0)
+        engine_lock.acquire()
+        try:
+            runner = mcp_server.start_paper_engine(client)  # type: ignore[arg-type]
+            assert runner is not None
+            _wait_for(lambda: not runner.is_alive())
+            assert "A paper engine is already running for this account" in capsys.readouterr().err
+        finally:
+            engine_lock.release()

@@ -51,20 +51,30 @@ Paper order IDs are negative (-1, -2, ...), so they never collide with real orde
 - **Price band.** A limit price must be within today's allowed range (the quote's minimum and maximum).
 - **Cash and shares.** A buy needs enough free cash for the order value plus fees. A sell needs enough free shares. Open buy orders hold their cash and open sell orders hold their shares until they fill, are cancelled or expire.
 - **Market orders** fill at once at the last price.
-- **Limit orders** fill at once at the limit price if it is reachable (buy limit at or above the last price, sell limit at or below it). Otherwise they rest as "Open" and fill at the limit price when a later call sees the last price cross it.
+- **Limit orders** fill at once at the limit price if it is reachable (buy limit at or above the last price, sell limit at or below it). Otherwise they rest as "Open" and fill at the limit price when a later call or the paper engine sees the last price cross it (see below).
 - **No partial fills.** A stock order fills completely or not at all.
 - **Settlement** (`t0`, `t1`, `t2`) is accepted and ignored.
 - **Amend and cancel** work on open paper orders only. A filled, cancelled or expired order returns a clear error.
 
-### Orders are checked only while your program runs
+### Orders fill while something is watching them
 
-There are no background threads. Every call that reaches the paper account (orders and the account reads above) first:
+Paper orders fill while something is watching them:
+
+- your own program (every call that reaches the paper account checks it),
+- Claude Desktop with the Younit extension (it runs the paper engine in the background while paper trading is on),
+- or the paper engine in a terminal: `uv run younit-paper`.
+
+The paper engine follows live prices for every stock with an open paper order and fills a resting limit order at its limit price as soon as the price crosses it (only while the market is open). It also expires orders after the close and executes fund orders when they are due. Only one engine runs per account; a second one exits with "A paper engine is already running for this account". Stop it with Ctrl+C.
+
+Every call that reaches the paper account (orders and the account reads above) first:
 
 1. expires orders whose session has ended,
 2. fills resting limit orders whose price was crossed (only while the market is open),
 3. executes fund orders that are due.
 
-If your program is not running, nothing is checked. A resting limit order whose price was crossed while your program was stopped does not fill at that earlier price.
+If none of these is running, open orders are checked the next time you use the SDK, and a price that crossed in between is not caught: the order does not fill at that earlier price.
+
+Several programs can use the same paper account at the same time, for example a script, the paper engine and Claude Desktop. They share the same cash, positions, orders and order IDs.
 
 ### DAY orders expire at the close
 
