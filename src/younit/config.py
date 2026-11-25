@@ -85,9 +85,6 @@ class Settings(BaseSettings):
         default="003",
         description=(
             "Sets the x-company-code header on all requests. "
-            "Valid values: '003', '009'. "
-            # DEFERRED: semantics of 003 vs 009 are undocumented; blocked on
-            # backend team confirmation.
             "Set EFG_COMPANY_CODE."
         ),
     )
