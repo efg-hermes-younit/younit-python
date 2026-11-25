@@ -128,3 +128,4 @@ The paper account is stored next to the SDK's device state:
 | `state.json` | Cash, positions with average cost, open orders, next order ID |
 | `history.jsonl` | One line per fill, cancel, expiry, rejection and reset (last 90 days) |
 | `state-<timestamp>.json` | Backups made by `paper_reset` |
+| `.lock` | Lock file that lets several programs use the account safely; leave it in place |

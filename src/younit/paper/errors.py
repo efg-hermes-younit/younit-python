@@ -12,3 +12,12 @@ class PaperTradingGuardError(EFGError):
     one of the six order endpoints was about to be sent; it was refused and
     never left this computer.
     """
+
+
+class PaperAccountBusy(EFGError):  # noqa: N818
+    """Another program held the paper account's lock for too long.
+
+    Every program using the same paper account takes a lock file while it
+    reads and changes the account. This error means the lock was not free
+    within the timeout; nothing was changed.
+    """

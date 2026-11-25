@@ -4,9 +4,14 @@ Layout, under the SDK state directory (same place as ``device.json``)::
 
     paper/<trading_id>/state.json      cash, positions, open orders, next order ID
     paper/<trading_id>/history.jsonl   one line per fill, cancel, expiry, reject, reset
+    paper/<trading_id>/.lock           cross-process lock (several programs, one account)
 
 ``state.json`` is written atomically (temporary file, then replace).
 History lines older than 90 days are dropped.
+
+Every read and write takes the ``.lock`` file lock, so several programs can
+use the same paper account. :meth:`PaperStore.locked` holds it across a whole
+read-change-save; it is re-entrant within one thread.
 """
 
 from __future__ import annotations
@@ -17,18 +22,26 @@ import re
 import shutil
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock, Timeout
+
 from younit import _state
 from younit._device import _replace
 from younit.logging import get_logger
+from younit.paper.errors import PaperAccountBusy
 
 _log = get_logger(__name__)
 
 STATE_FILE = "state.json"
 HISTORY_FILE = "history.jsonl"
+LOCK_FILE = ".lock"
+LOCK_TIMEOUT_SECONDS = 30.0
+BUSY_MESSAGE = "The paper account is busy in another program (waited {seconds:g} s). Try again."
 HISTORY_RETENTION = timedelta(days=90)
 _UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -44,12 +57,21 @@ class PaperStore:
     Args:
         trading_id: The account's trading ID (cleaned for use as a folder name).
         root: Base folder; defaults to ``<state dir>/paper``.
+        lock_timeout: Seconds to wait for another program to release the
+            account before :class:`~younit.paper.errors.PaperAccountBusy`.
     """
 
-    def __init__(self, trading_id: str, root: Path | None = None) -> None:
+    def __init__(
+        self,
+        trading_id: str,
+        root: Path | None = None,
+        lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+    ) -> None:
         base = root if root is not None else _state.state_dir() / "paper"
         self.directory = base / _folder_name(trading_id)
         self._lock = threading.Lock()
+        self._lock_timeout = lock_timeout
+        self._file_lock = FileLock(str(self.directory / LOCK_FILE), timeout=lock_timeout)
         self._pruned_on: str | None = None
 
     @property
@@ -60,21 +82,39 @@ class PaperStore:
     def history_path(self) -> Path:
         return self.directory / HISTORY_FILE
 
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the account's cross-process lock (re-entrant within one thread).
+
+        Raises:
+            PaperAccountBusy: The lock was not free within the timeout.
+        """
+        self.directory.mkdir(parents=True, exist_ok=True)
+        try:
+            self._file_lock.acquire()
+        except Timeout:
+            raise PaperAccountBusy(BUSY_MESSAGE.format(seconds=self._lock_timeout)) from None
+        try:
+            yield
+        finally:
+            self._file_lock.release()
+
     def load(self) -> dict[str, Any] | None:
         """The saved state, or None when there is none (or it cannot be read)."""
-        path = self.state_path
-        if not path.is_file():
-            return None
-        try:
-            data = json.loads(path.read_text("utf-8"))
-        except (OSError, ValueError):
-            _log.warning("paper_state_unreadable", path=str(path))
-            return None
-        return data if isinstance(data, dict) else None
+        with self.locked():
+            path = self.state_path
+            if not path.is_file():
+                return None
+            try:
+                data = json.loads(path.read_text("utf-8"))
+            except (OSError, ValueError):
+                _log.warning("paper_state_unreadable", path=str(path))
+                return None
+            return data if isinstance(data, dict) else None
 
     def save(self, state: dict[str, Any]) -> None:
         """Write ``state.json`` atomically."""
-        with self._lock:
+        with self.locked(), self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.directory, prefix=".state-", suffix=".json")
             try:
@@ -87,7 +127,7 @@ class PaperStore:
 
     def backup(self, now: datetime) -> Path | None:
         """Copy ``state.json`` to ``state-<timestamp>.json``; None if there is no state yet."""
-        with self._lock:
+        with self.locked(), self._lock:
             if not self.state_path.is_file():
                 return None
             target = self.directory / f"state-{now.strftime('%Y%m%d-%H%M%S-%f')}.json"
@@ -96,8 +136,7 @@ class PaperStore:
 
     def append_history(self, entry: dict[str, Any], now: datetime) -> None:
         """Append one history line; drop lines older than 90 days once a day."""
-        with self._lock:
-            self.directory.mkdir(parents=True, exist_ok=True)
+        with self.locked(), self._lock:
             today = now.date().isoformat()
             if self._pruned_on != today:
                 self._prune_locked(now)
@@ -107,12 +146,12 @@ class PaperStore:
 
     def read_history(self) -> list[dict[str, Any]]:
         """All history lines, oldest first (unreadable lines are skipped)."""
-        with self._lock:
+        with self.locked(), self._lock:
             return self._read_locked()
 
     def prune(self, now: datetime) -> None:
         """Drop history lines older than 90 days."""
-        with self._lock:
+        with self.locked(), self._lock:
             self._prune_locked(now)
             self._pruned_on = now.date().isoformat()
 

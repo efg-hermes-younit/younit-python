@@ -6,6 +6,8 @@ No network: the broker gets fake market data; Client tests use respx.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -26,7 +28,7 @@ from younit.models.market_data import Quote
 from younit.models.orders import Order, OrderHistoryEntry
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
 from younit.models.streaming import OrderUpdate
-from younit.paper import FeeModel, PaperTradingGuardError
+from younit.paper import FeeModel, PaperAccountBusy, PaperTradingGuardError
 from younit.paper import session as session_module
 from younit.paper.broker import PaperBroker
 from younit.paper.funds import FundRules
@@ -626,6 +628,143 @@ class TestStoreAndReset:
 
     def test_folder_name_is_cleaned(self, tmp_path: Path) -> None:
         assert PaperStore("../evil id", root=tmp_path).directory == tmp_path / "_evil_id"
+
+
+# ---------------------------------------------------------------------------
+# One paper account used by several programs (one broker per program)
+# ---------------------------------------------------------------------------
+
+_WORKER = """
+import sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from younit.enums import OperationType
+from younit.models.market_data import Quote
+from younit.paper.broker import PaperBroker
+from younit.paper.session import MarketSession
+from younit.paper.store import PaperStore
+
+root, orders = Path(sys.argv[1]), int(sys.argv[2])
+quote = Quote(stock_id=101, symbol="COMI", last=100.0, min_price=90.0, max_price=110.0, market_id=1)
+broker = PaperBroker(
+    store=PaperStore("acct", root=root),
+    initial_cash=100_000.0,
+    resolve=lambda symbol, market_id: (1, 101),
+    quote=lambda symbol, market_id: quote,
+    list_funds=lambda: [],
+    session=MarketSession(),
+    clock=lambda: datetime(2026, 11, 18, 11, tzinfo=ZoneInfo("Africa/Cairo")),
+)
+for _ in range(orders):
+    print(broker.place_order("COMI", 1, OperationType.BUY).order_id, flush=True)
+"""
+
+
+class TestSharedAccount:
+    def test_alternating_orders_all_survive_with_correct_cash_and_positions(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        a = make_broker(tmp_path, clock, market)
+        b = make_broker(tmp_path, clock, market)
+        a.place_order("COMI", 10, OperationType.BUY)  # 1,000 + 2 fee
+        b.place_order("HRHO", 5, OperationType.BUY)  # 500 + 2 fee
+        a.place_order("COMI", 1, OperationType.BUY, limit=95.0)  # rests, reserves 97
+        b.place_order("HRHO", 2, OperationType.SELL, limit=105.0)  # rests
+
+        for broker in (a, b):
+            held = {p.symbol: p.quantity for p in broker.positions()}
+            assert held == {"COMI": 10, "HRHO": 5}
+            assert broker.portfolio().total_cash == 100_000 - 1_002 - 502
+            assert {row["OrderId"] for row in broker.list_orders()} >= {-3, -4}
+            assert broker.get_order(-3).status_text == "Open"
+            assert broker.get_order(-4).status_text == "Open"
+            assert broker.buying_power("COMI").buying_power == pytest.approx(
+                100_000 - 1_002 - 502 - 97
+            )
+
+    def test_order_ids_are_unique_and_consecutive_across_brokers(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        a = make_broker(tmp_path, clock, market)
+        b = make_broker(tmp_path, clock, market)
+        ids = [
+            (a if i % 2 == 0 else b).place_order("COMI", 1, OperationType.BUY).order_id
+            for i in range(6)
+        ]
+        assert ids == [-1, -2, -3, -4, -5, -6]
+        for order_id in ids:
+            assert a.get_order(order_id).order_id == order_id
+            assert b.get_order(order_id).order_id == order_id
+
+    def test_cancel_by_one_broker_is_seen_by_the_other(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        a = make_broker(tmp_path, clock, market)
+        b = make_broker(tmp_path, clock, market)
+        order_id = a.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
+        assert b.cancel_order(order_id) is True
+        assert a.get_order(order_id).status_text == "Cancelled"
+        assert b.get_order(order_id).status_text == "Cancelled"
+        with pytest.raises(InvalidOrder, match="already cancelled"):
+            a.cancel_order(order_id)
+        assert a.portfolio().total_cash == 100_000
+
+    def test_reset_keeps_order_ids_placed_by_another_broker(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        a = make_broker(tmp_path, clock, market)
+        b = make_broker(tmp_path, clock, market)
+        b.place_order("COMI", 1, OperationType.BUY)
+        b.place_order("COMI", 1, OperationType.BUY)
+        a.reset(5_000)
+        assert b.portfolio().total_cash == 5_000
+        assert b.place_order("COMI", 1, OperationType.BUY).order_id == -3
+
+    def test_busy_account_raises_a_clear_error(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        broker = PaperBroker(
+            store=PaperStore("acct", root=tmp_path, lock_timeout=0.2),
+            initial_cash=100_000.0,
+            resolve=market.resolve,
+            quote=market.quote,
+            list_funds=market.list_funds,
+            session=MarketSession(),
+            clock=clock,
+        )
+        other_program = PaperStore("acct", root=tmp_path)
+        with other_program.locked(), pytest.raises(PaperAccountBusy) as exc_info:
+            broker.portfolio()
+        assert str(exc_info.value) == (
+            "The paper account is busy in another program (waited 0.2 s). Try again."
+        )
+
+    def test_two_real_processes_share_the_account(self, tmp_path: Path) -> None:
+        script = tmp_path / "worker.py"
+        script.write_text(_WORKER, "utf-8")
+        per_process = 10
+        workers = [
+            subprocess.Popen(  # noqa: S603 - fixed argv: this interpreter running a test worker
+                [sys.executable, str(script), str(tmp_path), str(per_process)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(2)
+        ]
+        ids: list[int] = []
+        for worker in workers:
+            out, err = worker.communicate(timeout=120)
+            assert worker.returncode == 0, err
+            ids += [int(line) for line in out.split()]
+
+        assert sorted(ids, reverse=True) == list(range(-1, -2 * per_process - 1, -1))
+        state = json.loads((tmp_path / "acct" / "state.json").read_text("utf-8"))
+        assert state["positions"]["101"]["quantity"] == 2 * per_process
+        assert state["cash"] == pytest.approx(100_000 - 2 * per_process * 102)
+        assert state["next_order_id"] == -2 * per_process - 1
 
 
 # ---------------------------------------------------------------------------

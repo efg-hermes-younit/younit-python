@@ -9,7 +9,7 @@ here); the broker is imported from :mod:`younit.paper.broker`.
 
 from __future__ import annotations
 
-from younit.paper.errors import PaperTradingGuardError
+from younit.paper.errors import PaperAccountBusy, PaperTradingGuardError
 from younit.paper.fees import FeeModel
 
-__all__ = ["FeeModel", "PaperTradingGuardError"]
+__all__ = ["FeeModel", "PaperAccountBusy", "PaperTradingGuardError"]

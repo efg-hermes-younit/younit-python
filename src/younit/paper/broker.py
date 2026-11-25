@@ -6,8 +6,10 @@ Orders, cash and positions are simulated here and saved by
 order endpoints.
 
 Work happens only inside calls: at the start of every call the broker
-expires finished DAY/GTD orders, fills resting limit orders whose price
-was crossed, and executes due fund orders. There are no background threads.
+takes the account's file lock, reloads ``state.json`` (another program may
+have changed it), expires finished DAY/GTD orders, fills resting limit
+orders whose price was crossed, and executes due fund orders. There are no
+background threads.
 """
 
 from __future__ import annotations
@@ -166,12 +168,13 @@ class PaperBroker:
         self._funds_cache: tuple[float, dict[int, Fund]] | None = None
 
         now = self._clock()
-        loaded = store.load()
-        if loaded is None:
-            loaded = self._fresh_state(initial_cash, next_order_id=-1, now=now)
-            store.save(loaded)
-        self._state: dict[str, Any] = loaded
-        store.prune(now)
+        with self._lock, store.locked():
+            loaded = store.load()
+            if loaded is None:
+                loaded = self._fresh_state(initial_cash, next_order_id=-1, now=now)
+                store.save(loaded)
+            self._state: dict[str, Any] = loaded
+            store.prune(now)
 
     @classmethod
     def from_client(cls, client: Client) -> PaperBroker:
@@ -453,7 +456,8 @@ class PaperBroker:
             on_error=on_error,
             _ls_subscription=_PaperHandle(),
         )
-        with self._lock:
+        with self._lock, self._store.locked():
+            self._reload()
             self._listeners.append(sub)
             snapshot = [
                 self._event(o, "ADD") for o in self._sorted_orders() if o["status"] in _ACTIVE
@@ -476,8 +480,9 @@ class PaperBroker:
         """Back up ``state.json``, start a fresh account and log a reset line."""
         if isinstance(cash, bool) or not math.isfinite(cash) or cash <= 0:
             raise ValueError("cash must be a positive number.")
-        with self._lock:
+        with self._lock, self._store.locked():
             now = self._clock()
+            self._reload()
             backup = self._store.backup(now)
             next_id = int(self._state.get("next_order_id", -1))
             self._state = self._fresh_state(float(cash), next_order_id=next_id, now=now)
@@ -497,14 +502,16 @@ class PaperBroker:
         return self.portfolio()
 
     # ------------------------------------------------------------------
-    # Call wrapper: sync first, save, then push events outside the lock
+    # Call wrapper: lock, reload, sync, act, save; push events after the lock
     # ------------------------------------------------------------------
 
     def _call(self, action: Callable[[datetime, list[dict[str, str | None]]], _T]) -> _T:
         events: list[dict[str, str | None]] = []
         try:
-            with self._lock:
+            # Thread lock first, then the file lock: other programs may use this account.
+            with self._lock, self._store.locked():
                 now = self._clock()
+                self._reload()
                 try:
                     self._sync(now, events)
                     return action(now, events)
@@ -514,6 +521,19 @@ class PaperBroker:
                         self._dirty = False
         finally:
             self._dispatch(events)
+
+    def _reload(self) -> None:
+        """Replace the in-memory state with ``state.json`` (call under the file lock).
+
+        Another program may have changed the account since the last call. If the
+        file is gone or unreadable, the in-memory copy is kept and written back.
+        """
+        loaded = self._store.load()
+        if loaded is None:
+            self._dirty = True
+            return
+        self._state = loaded
+        self._dirty = False
 
     def _sync(self, now: datetime, events: list[dict[str, str | None]]) -> None:
         self._drop_old_orders(now)
