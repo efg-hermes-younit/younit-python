@@ -32,6 +32,7 @@ from younit.models.orders import Order, OrderHistoryEntry
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
 from younit.models.streaming import OrderUpdate
 from younit.paper import FeeModel, PaperAccountBusy, PaperTradingGuardError
+from younit.paper import broker as broker_module
 from younit.paper import session as session_module
 from younit.paper.broker import PaperBroker
 from younit.paper.engine import EngineAlreadyRunning, PaperEngine
@@ -826,6 +827,40 @@ def _fills(root: Path) -> list[dict[str, Any]]:
     if not (root / "acct" / "history.jsonl").is_file():
         return []
     return [e for e in _history(root) if e["event"] == "fill"]
+
+
+class TestRestingOrderNotice:
+    @pytest.fixture
+    def logged(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+        lines: list[tuple[str, str]] = []
+        for level in ("info", "warning"):
+            monkeypatch.setattr(
+                broker_module._log,
+                level,
+                lambda event, _level=level, **_kw: lines.append((_level, event)),
+            )
+        return lines
+
+    def test_one_warning_for_several_resting_orders(
+        self, broker: PaperBroker, logged: list[tuple[str, str]]
+    ) -> None:
+        broker.place_order("COMI", 1, OperationType.BUY, limit=95.0)
+        broker.place_order("HRHO", 1, OperationType.BUY, limit=95.0)
+        broker.place_fund_order(FUND_ID, 1, OperationType.BUY, 24.0)
+        assert logged == [("warning", broker_module.RESTING_ORDER_MESSAGE)]
+
+    def test_pending_fund_order_warns_on_its_own(
+        self, broker: PaperBroker, logged: list[tuple[str, str]]
+    ) -> None:
+        assert broker.place_fund_order(FUND_ID, 1, OperationType.BUY, 24.0).status_text == "Pending"
+        assert logged == [("warning", broker_module.RESTING_ORDER_MESSAGE)]
+
+    def test_no_message_for_orders_that_fill_at_once(
+        self, broker: PaperBroker, logged: list[tuple[str, str]]
+    ) -> None:
+        broker.place_order("COMI", 1, OperationType.BUY)  # market order
+        broker.place_order("COMI", 1, OperationType.BUY, limit=101.0)  # reachable limit
+        assert logged == []
 
 
 class TestPaperEngine:

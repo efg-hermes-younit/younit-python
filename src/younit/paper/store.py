@@ -40,6 +40,7 @@ _log = get_logger(__name__)
 STATE_FILE = "state.json"
 HISTORY_FILE = "history.jsonl"
 LOCK_FILE = ".lock"
+ENGINE_LOCK_FILE = ".engine.lock"
 LOCK_TIMEOUT_SECONDS = 30.0
 BUSY_MESSAGE = "The paper account is busy in another program (waited {seconds:g} s). Try again."
 HISTORY_RETENTION = timedelta(days=90)

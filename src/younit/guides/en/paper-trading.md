@@ -51,7 +51,7 @@ Paper order IDs are negative (-1, -2, ...), so they never collide with real orde
 - **Price band.** A limit price must be within today's allowed range (the quote's minimum and maximum).
 - **Cash and shares.** A buy needs enough free cash for the order value plus fees. A sell needs enough free shares. Open buy orders hold their cash and open sell orders hold their shares until they fill, are cancelled or expire.
 - **Market orders** fill at once at the last price.
-- **Limit orders** fill at once at the limit price if it is reachable (buy limit at or above the last price, sell limit at or below it). Otherwise they rest as "Open" and fill at the limit price when a later call or the paper engine sees the last price cross it (see below).
+- **Limit orders** fill at once at the limit price if it is reachable (buy limit at or above the last price, sell limit at or below it). Otherwise they rest as "Open" and fill at the limit price when a later call or the paper engine sees the last price cross it (see below). When an order rests (or a fund order is "Pending"), the SDK logs this warning once per `Client`: "This order fills only while a paper engine is running: run `uv run younit-paper` in another terminal and leave it open, or use Claude Desktop with the Younit extension. Run only one engine per account."
 - **No partial fills.** A stock order fills completely or not at all.
 - **Settlement** (`t0`, `t1`, `t2`) is accepted and ignored.
 - **Amend and cancel** work on open paper orders only. A filled, cancelled or expired order returns a clear error.

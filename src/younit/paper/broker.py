@@ -69,6 +69,11 @@ MARKET_CLOSED_MESSAGE = (
     "The market is closed. Paper orders trade Sunday to Thursday, 10:00 to 14:30 Cairo time."
 )
 FUND_AMEND_MESSAGE = "Amending fund orders is not supported in paper trading."
+RESTING_ORDER_MESSAGE = (
+    "This order fills only while a paper engine is running: run `uv run younit-paper` in "
+    "another terminal and leave it open, or use Claude Desktop with the Younit extension. "
+    "Run only one engine per account."
+)
 _EPSILON = 1e-9
 
 QuoteFn = Callable[[str, int | None], Quote]
@@ -171,6 +176,7 @@ class PaperBroker:
         self._funds_cache: tuple[float, dict[int, Fund]] | None = None
         # History lines written by the current call (fills, expiries, fund executions).
         self._finished: list[dict[str, Any]] = []
+        self._resting_warned = False
 
         now = self._clock()
         with self._lock, store.locked():
@@ -287,14 +293,20 @@ class PaperBroker:
         confirm: bool = True,
     ) -> Order:
         """Place a paper stock order (same arguments as ``Client.place_order``)."""
+        resting = False
 
         def action(now: datetime, events: list[dict[str, str | None]]) -> Order:
+            nonlocal resting
             order = self._place_stock(
                 symbol, qty, operation, limit, expire, expire_date, now, events
             )
+            resting = order["status"] == OPEN
             return self._order_model(order, full=confirm)
 
-        return self._call(action)
+        result = self._call(action)
+        if resting:
+            self._note_watcher(result.order_id)
+        return result
 
     def amend_order(
         self, order_id: int, qty: int | None = None, price: float | None = None
@@ -355,8 +367,10 @@ class PaperBroker:
         self, fund_id: int, qty: int, operation: OperationType, price: float
     ) -> Order:
         """Place a paper fund order; when it fills depends on the fund's rules."""
+        pending = False
 
         def action(now: datetime, events: list[dict[str, str | None]]) -> Order:
+            nonlocal pending
             if qty <= 0:
                 raise InvalidOrder(f"qty must be a positive integer, got {qty}")
             if not math.isfinite(price) or price <= 0:
@@ -404,9 +418,21 @@ class PaperBroker:
             if fill_now and fund.nav is not None and fund.nav > 0:
                 # Backward (Money Market) fund before the cut-off: the price is known now.
                 self._execute_fund(order, float(fund.nav), now, events)
+            pending = order["status"] == PENDING
             return self._order_model(order, full=True)
 
-        return self._call(action)
+        result = self._call(action)
+        if pending:
+            self._note_watcher(result.order_id)
+        return result
+
+    def _note_watcher(self, order_id: int | None) -> None:
+        """Warn once per broker (one per Client) that resting orders need a paper engine."""
+        with self._lock:
+            if self._resting_warned:
+                return
+            self._resting_warned = True
+        _log.warning(RESTING_ORDER_MESSAGE, order_id=order_id)
 
     def _listed_fund(self, fund_id: int) -> Fund:
         """The fund's live fund-list row; its rules decide when the order fills."""

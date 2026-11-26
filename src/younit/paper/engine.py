@@ -35,13 +35,13 @@ from younit.exceptions import EFGError
 from younit.logging import get_logger
 from younit.models.streaming import SymbolUpdate
 from younit.paper.broker import OPEN, PaperBroker
+from younit.paper.store import ENGINE_LOCK_FILE
 
 if TYPE_CHECKING:
     from younit.streaming.client import StreamingClient
 
 _log = get_logger(__name__)
 
-ENGINE_LOCK_FILE = ".engine.lock"
 REFRESH_SECONDS = 10.0
 SYNC_SECONDS = 30.0
 RECONNECT_SECONDS = 30.0
