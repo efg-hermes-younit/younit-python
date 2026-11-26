@@ -343,14 +343,22 @@ class StreamingClient:
             :class:`~younit.models.streaming.Subscription` handle.
         """
         stock_id = self._symbol_resolver(symbol)
-        item = f"ts{stock_id}"
+        return self._subscribe_trades_id(stock_id, on_update, on_error)
+
+    def _subscribe_trades_id(
+        self,
+        stock_id: int,
+        on_update: Callable[[TradeUpdate], None],
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> Subscription:
+        """SecurityTrades subscription by stock ID."""
 
         def _callback(raw: dict[str, str | None]) -> None:
             on_update(TradeUpdate(raw))
 
         return self.subscribe_raw(
             mode=_MODE_COMMAND,
-            item=item,
+            item=f"ts{stock_id}",
             fields=TRADE_FIELDS,
             on_update=_callback,
             on_error=on_error,

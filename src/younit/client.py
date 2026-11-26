@@ -26,7 +26,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -35,6 +35,7 @@ import httpx
 from pydantic import ValidationError
 
 from younit import _security_class_snapshot
+from younit import trade_tape as _trade_tape
 from younit._device import (
     DeviceBinding,
     RequestAuth,
@@ -69,7 +70,13 @@ from younit.models.funds import Fund, FundOrderHistoryEntry, FundPerformance
 from younit.models.market_data import HistoricalCandle, LivePrice, Quote, StockInfo
 from younit.models.orders import FundOrderRequest, Order, OrderHistoryEntry, OrderRequest
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
-from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate, TopMover
+from younit.models.streaming import (
+    MarketUpdate,
+    Subscription,
+    SymbolUpdate,
+    TopMover,
+    TradeUpdate,
+)
 from younit.paper.broker import PAPER_PROFILE_ID, PaperBroker
 from younit.streaming.client import StreamingClient
 from younit.symbols import SymbolCache
@@ -81,6 +88,10 @@ LIVE_PRICE_FALLBACK_MESSAGE = (
     "live_price: no streaming update in time, using the REST quote; "
     "the price may be the previous close."
 )
+# today_candles: the trade-tape replay is over once no trade arrives for this long;
+# with no trade at all after _TAPE_FIRST_TRADE_WAIT there are none yet today.
+_TAPE_QUIET_SECONDS = 1.0
+_TAPE_FIRST_TRADE_WAIT = 3.0
 
 # Same Africa/Cairo convention used for datetime parsing elsewhere in the SDK
 # (see models/funds.py, models/market_data.py).
@@ -1415,6 +1426,105 @@ class Client:
             date_from=date_from,
             date_to=date_to,
         )
+
+    def today_candles(
+        self,
+        symbol: str,
+        minutes: int = 1,
+        timeout: float = 10.0,
+        *,
+        market_id: int | None = None,
+    ) -> list[HistoricalCandle]:
+        """Today's intraday OHLCV candles, built from the exchange trade tape.
+
+        Subscribes to the trade tape, collects the day's trades so far (the
+        server replays them on subscribe) until no new trade arrives for about
+        a second or ``timeout`` passes, then unsubscribes. Trades are
+        de-duplicated, sorted by time and grouped into candles.
+
+        Use this for today's prices: :meth:`historical_prices` only has past
+        days, and its daily ``open`` is the previous close. Streaming does not
+        count toward the API rate limits.
+
+        Args:
+            symbol: Ticker symbol (e.g. ``"ATLC"``).
+            minutes: Candle size: a divisor of 60 (1, 5, 15, 30, 60, ...) or a
+                multiple of 60 up to the session length (270). Default 1.
+            timeout: Maximum seconds to collect trades. Default 10.
+            market_id: Market to resolve the ticker in (see :meth:`quote`).
+
+        Returns:
+            Candles oldest first. ``open`` is the first trade, ``close`` the
+            last, ``volume`` the sum; ``timestamp`` is the candle start in
+            Africa/Cairo time. Empty if there are no trades yet today (before
+            the open, or a holiday).
+
+        Raises:
+            ValueError: If ``minutes`` is not a valid candle size.
+            InvalidSymbol: If the ticker is not found.
+            ConnectionFailed: If the streaming connection cannot be made.
+        """
+        _trade_tape.validate_minutes(minutes)
+        return _trade_tape.build_candles(
+            self._today_trades(symbol, timeout, market_id=market_id), minutes
+        )
+
+    def today_open(
+        self, symbol: str, timeout: float = 10.0, *, market_id: int | None = None
+    ) -> float | None:
+        """Today's real opening price: the price of the first trade of the day.
+
+        Read from the trade tape (see :meth:`today_candles`). This is not the
+        ``open`` field of the streaming quote (``SymbolUpdate.open``), which is
+        the previous close on this feed, nor the daily ``open`` of
+        :meth:`historical_prices`.
+
+        Returns:
+            The first trade's price in EGP, or None if there are no trades yet today.
+        """
+        trades = self._today_trades(symbol, timeout, market_id=market_id)
+        return trades[0][1].price if trades else None
+
+    def _today_trades(
+        self, symbol: str, timeout: float = 10.0, *, market_id: int | None = None
+    ) -> list[_trade_tape.TimedTrade]:
+        """Today's trades so far from the trade tape, de-duplicated and sorted by time."""
+        _, stock_id = self._resolve(symbol, market_id)
+        events: list[TradeUpdate] = []
+        guard = threading.Lock()
+        last_arrival: list[float] = []
+
+        def _on_update(update: TradeUpdate) -> None:
+            with guard:
+                events.append(update)
+                last_arrival[:] = [time.monotonic()]
+
+        deadline = time.monotonic() + max(timeout, 0.0)
+        if not self.streaming.is_connected():
+            self.streaming.connect(timeout=max(deadline - time.monotonic(), 0.01))
+        sub = self.streaming._subscribe_trades_id(stock_id, _on_update)
+        started = time.monotonic()
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                with guard:
+                    last = last_arrival[0] if last_arrival else None
+                if last is None:
+                    if now - started >= _TAPE_FIRST_TRADE_WAIT:
+                        break  # nothing replayed: no trades yet today
+                elif now - last >= _TAPE_QUIET_SECONDS:
+                    break  # the replay of the day's trades has stopped
+                time.sleep(0.05)
+        finally:
+            try:
+                self.streaming.unsubscribe(sub)
+            except StreamingError as exc:
+                _log.debug("today_trades_unsubscribe_failed", error=type(exc).__name__)
+        with guard:
+            received = list(events)
+        return _trade_tape.timed_trades(received, datetime.now(UTC).date())
 
     def search_stocks(self, query: str) -> list[StockInfo]:
         """Search for stocks by ticker substring (local search over cache).

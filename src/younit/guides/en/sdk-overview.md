@@ -33,7 +33,9 @@ with Client() as client:
 |---|---|
 | `client.quote(symbol)` | Price snapshot: the allowed order price range and trading flags. Its `last` can be the previous close during market hours. `client.stock_info(symbol)` is the same. |
 | `client.live_price(symbol, timeout=3.0)` | The current price from the live feed (`LivePrice`: `last`, `bid`, `ask`, `min_price`, `max_price`, `previous_close`, `source`). Falls back to `quote` (`source="rest"`) if the feed does not answer in time. |
-| `client.historical_prices(symbol, period, date_from, date_to)` | OHLCV candles. `period` is the candle size (`ChartPeriod.DAY`, `WEEK`, `MONTH`, `YEAR`); dates are `"YYYY-MM-DD"`. |
+| `client.historical_prices(symbol, period, date_from, date_to)` | OHLCV candles. `period` is the candle size (`ChartPeriod.DAY`, `WEEK`, `MONTH`, `YEAR`); dates are `"YYYY-MM-DD"`. Past days only; the daily `open` is the previous close. |
+| `client.today_candles(symbol, minutes=1)` | Today's intraday OHLCV candles from the trade tape (Cairo time); `[]` before the open. |
+| `client.today_open(symbol)` | Today's real opening price (the first trade), or `None`. |
 | `client.list_stocks(market_id)` | Every security on a market. |
 | `client.search_stocks(query)` | Stocks whose ticker symbol contains `query` (any letter case), in every market. |
 | `client.list_by_class(*class_names)`, `client.list_otc()`, `client.list_same_day_eligible()` | Filters over `list_stocks()`. Each one reads the stock list again. |

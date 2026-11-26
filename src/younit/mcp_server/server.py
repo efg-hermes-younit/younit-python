@@ -40,6 +40,7 @@ from typing import Any, Literal, TypeVar
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+from younit import trade_tape as _trade_tape
 from younit.client import Client
 from younit.exceptions import AuthError, ConfigError, EFGError, RateLimited
 from younit.fund_rules import Valuation, rules_for
@@ -1050,6 +1051,40 @@ def historical_prices(
         symbol=symbol, period=period, date_from=date_from, date_to=date_to
     )
     return [c.model_dump(mode="json") for c in candles]
+
+
+@_tool()
+def today_candles(symbol: str, minutes: int = 15) -> dict[str, Any]:
+    """Today's intraday candles built from the exchange trade tape. Use this for today's real open and intraday prices; historical_prices only has past days and its open is the previous close.
+
+    Args:
+        symbol: EGX ticker code (e.g. "COMI"). Always uppercase.
+        minutes: Candle size in minutes: 1, 5, 15 (default), 30, 60, or a
+            multiple of 60 up to 270.
+
+    Returns:
+        Dict with:
+        - symbol: Ticker code
+        - minutes: Candle size in minutes
+        - open: Today's real opening price in EGP (the first trade), or null if
+          there are no trades yet today
+        - volume: Shares traded today so far
+        - trades: Number of trades today so far
+        - candles: List of candles, oldest first, each with timestamp (candle
+          start, Cairo time), open, high, low, close and volume
+        Empty candles and null open before the open or on a holiday.
+    """  # noqa: E501
+    _trade_tape.validate_minutes(minutes)
+    trades = _get_client()._today_trades(symbol)
+    candles = _trade_tape.build_candles(trades, minutes)
+    return {
+        "symbol": symbol.strip().upper(),
+        "minutes": minutes,
+        "open": trades[0][1].price if trades else None,
+        "volume": sum(float(t.volume or 0) for _, t in trades),
+        "trades": len(trades),
+        "candles": [c.model_dump(mode="json") for c in candles],
+    }
 
 
 @_tool()

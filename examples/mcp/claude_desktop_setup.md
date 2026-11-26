@@ -52,6 +52,7 @@ By default (`EFG_MCP_READONLY` unset or not `false`), Claude can:
 - `trending_stocks` — Most active stocks right now
 - `search_stocks` — Find stocks by partial ticker (e.g. "COM" → "COMI")
 - `historical_prices` — OHLCV candle data (Day / Week / Month / Year)
+- `today_candles` — today's intraday candles and real opening price, from the trade tape
 
 **Real-time streaming snapshots:**
 - `streaming_quote` — Live price snapshot via Lightstreamer (more current than `quote`)
