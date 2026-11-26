@@ -499,6 +499,7 @@ ORDER_TOOLS = (
 
 GUIDE_NAMES = {
     "readme": "README.md",
+    "install": "install.md",
     "getting-started": "getting-started.md",
     "sdk-overview": "sdk-overview.md",
     "trading-setup": "trading-setup.md",
@@ -525,6 +526,7 @@ GUIDE_TOPICS = {
     "funds": "funds.md",
     "mcp-setup": "mcp-setup.md",
     "sdk-overview": "sdk-overview.md",
+    "install": "install.md",
 }
 
 
@@ -566,6 +568,11 @@ class TestInstructionsAndOrderDocs:
             "answer as you normally would, and feel free to build on the guides with your own "
             "explanation and examples. Answer in the user's language."
         )
+
+    def test_server_instructions_point_to_the_install_guide(self) -> None:
+        text = mcp_server.app.instructions or ""
+        assert 'follow younit_guide("install") step by step, starting with step 0' in text
+        assert "Never ask for the API key or trading ID in the chat; never print .env." in text
 
     def test_server_instructions_keep_the_safety_rules(self) -> None:
         text = mcp_server.app.instructions or ""

@@ -72,6 +72,11 @@ GUIDE_INSTRUCTIONS = (
     "as you normally would, and feel free to build on the guides with your own explanation "
     "and examples. Answer in the user's language."
 )
+INSTALL_INSTRUCTIONS = (
+    "When the user asks to download, install or set up the Younit SDK or repo, follow "
+    'younit_guide("install") step by step, starting with step 0. Ask for the folder. Never '
+    "ask for the API key or trading ID in the chat; never print .env."
+)
 SAFETY_INSTRUCTIONS = (
     "Orders use real money. Order tools exist only when read-only mode is off, and the server "
     "caps each order's value and the number of orders per day; get_safety_settings shows the "
@@ -84,7 +89,7 @@ SAFETY_INSTRUCTIONS = (
     "find out. Fund orders are processed at the daily price; check them later with "
     "list_orders."
 )
-INSTRUCTIONS = f"{GUIDE_INSTRUCTIONS}\n{SAFETY_INSTRUCTIONS}"
+INSTRUCTIONS = f"{GUIDE_INSTRUCTIONS}\n{INSTALL_INSTRUCTIONS}\n{SAFETY_INSTRUCTIONS}"
 RATE_LIMITED_MESSAGE = (
     "Rate limited by Younit. Wait at least 60 seconds before the next call; "
     "do not retry immediately."
@@ -600,6 +605,7 @@ def list_orders(market_id: int = 1) -> list[dict[str, Any]]:
 GUIDE_LANGUAGE = "en"
 GUIDE_FILES: dict[str, str] = {
     "readme": "README.md",
+    "install": "install.md",
     "getting-started": "getting-started.md",
     "sdk-overview": "sdk-overview.md",
     "trading-setup": "trading-setup.md",
@@ -627,6 +633,7 @@ GUIDE_TOPICS: dict[str, str] = {
     "funds": "funds.md",
     "mcp-setup": "mcp-setup.md",
     "sdk-overview": "sdk-overview.md",
+    "install": "install.md",
 }
 GuideTopic = Literal[
     "setup",
@@ -641,6 +648,7 @@ GuideTopic = Literal[
     "funds",
     "mcp-setup",
     "sdk-overview",
+    "install",
 ]
 
 
@@ -678,7 +686,8 @@ def younit_guide(topic: GuideTopic) -> str:
     errors, setup, the SDK and this connector.
 
     Args:
-        topic: "getting-started", "sdk-overview", "setup" (enrolling the computer),
+        topic: "install" (download and install the SDK, step by step), "getting-started",
+            "sdk-overview", "setup" (enrolling the computer),
             "good-practices", "rate-limits", "market-data", "orders", "funds",
             "errors-and-fixes", "mcp-setup", "fair-trading", or any other topic
             listed in this tool's input schema.

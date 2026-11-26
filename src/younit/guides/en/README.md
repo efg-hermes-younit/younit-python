@@ -4,6 +4,7 @@ Short guides for anyone trading with the Younit SDK or the Younit AI connector. 
 
 | Guide | Read it when |
 |---|---|
+| [Install](install.md) | You have never used Git or Python: install the SDK on Windows, Mac or Linux, step by step (an AI assistant can follow it for you) |
 | [Getting started](getting-started.md) | You are new: Trading ID and API key, install, first price, first order |
 | [SDK overview](sdk-overview.md) | You write Python: the `Client`, its methods, the main models and the errors to catch, on one page |
 | [Trading setup](trading-setup.md) | Before your first order: enrolling your computer, the administrator prompt, changing computers, error messages |
