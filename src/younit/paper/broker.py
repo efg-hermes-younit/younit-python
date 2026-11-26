@@ -1,6 +1,7 @@
 """PaperBroker: the paper account and every paper order rule.
 
-Market data stays live (quotes, the fund list, the market status stream).
+Market data stays live (prices from the streaming feed via
+``Client.live_price``, the fund list, the market status stream).
 Orders, cash and positions are simulated here and saved by
 :class:`~younit.paper.store.PaperStore`. Nothing is ever sent to the
 order endpoints.
@@ -19,7 +20,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -28,7 +29,7 @@ from younit.enums import OperationType
 from younit.exceptions import InsufficientFunds, InvalidOrder, NotFound, OrderRejected
 from younit.logging import get_logger
 from younit.models.funds import Fund
-from younit.models.market_data import Quote
+from younit.models.market_data import LivePrice
 from younit.models.orders import Order, OrderHistoryEntry
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
 from younit.models.streaming import OrderUpdate, Subscription
@@ -69,6 +70,10 @@ MARKET_CLOSED_MESSAGE = (
     "The market is closed. Paper orders trade Sunday to Thursday, 10:00 to 14:30 Cairo time."
 )
 FUND_AMEND_MESSAGE = "Amending fund orders is not supported in paper trading."
+NO_PRICE_MESSAGE = (
+    "No current price for {symbol} right now, so the paper order was not placed or changed. "
+    "Try again."
+)
 RESTING_ORDER_MESSAGE = (
     "This order fills only while a paper engine is running: run `uv run younit-paper` in "
     "another terminal and leave it open, or use Claude Desktop with the Younit extension. "
@@ -76,7 +81,8 @@ RESTING_ORDER_MESSAGE = (
 )
 _EPSILON = 1e-9
 
-QuoteFn = Callable[[str, int | None], Quote]
+PriceKey = tuple[str, int]  # (symbol, market_id)
+LivePricesFn = Callable[[list[PriceKey]], Mapping[Any, LivePrice]]
 ResolveFn = Callable[[str, int | None], tuple[int, int]]
 FundsFn = Callable[[], list[Fund]]
 
@@ -127,6 +133,15 @@ def _side_name(order: dict[str, Any]) -> str:
     return "Buy" if order["side"] == "buy" else "Sell"
 
 
+def _held_symbols(state: dict[str, Any]) -> Iterable[PriceKey]:
+    """(symbol, market_id) of every stock position in ``state``."""
+    return {
+        (str(p["symbol"]), int(p["market_id"]))
+        for p in state.get("positions", {}).values()
+        if int(p.get("quantity", 0)) > 0
+    }
+
+
 class PaperBroker:
     """Simulated broker for one paper account.
 
@@ -134,14 +149,16 @@ class PaperBroker:
         store: Where the account is saved.
         initial_cash: Starting cash for a new account, in EGP.
         resolve: ``(symbol, market_id) -> (market_id, stock_id)``.
-        quote: ``(symbol, market_id) -> Quote`` (live).
+        live_prices: ``[(symbol, market_id), ...] -> {(symbol, market_id): LivePrice}``:
+            current prices from the streaming feed, fetched together
+            (``Client._live_prices``). Symbols it cannot price are left out.
         list_funds: Returns the live fund list (market 1).
         session: Market session rules.
         default_market_id: Market used when a read gets no market_id.
         fees: Stock fees.
         fund_rules: Fund rules and fees.
         clock: Returns the current time (Africa/Cairo).
-        monotonic: Monotonic clock for the 2 second quote cache.
+        monotonic: Monotonic clock for the 2 second price cache.
     """
 
     def __init__(
@@ -150,7 +167,7 @@ class PaperBroker:
         store: PaperStore,
         initial_cash: float,
         resolve: ResolveFn,
-        quote: QuoteFn,
+        live_prices: LivePricesFn,
         list_funds: FundsFn,
         session: MarketSession,
         default_market_id: int = 1,
@@ -161,7 +178,7 @@ class PaperBroker:
     ) -> None:
         self._store = store
         self._resolve = resolve
-        self._quote_fn = quote
+        self._live_prices_fn = live_prices
         self._list_funds = list_funds
         self._session = session
         self._default_market_id = default_market_id
@@ -172,7 +189,11 @@ class PaperBroker:
         self._lock = threading.RLock()
         self._dirty = False
         self._listeners: list[Subscription] = []
-        self._quotes: dict[tuple[str, int], tuple[float, Quote]] = {}
+        self._prices: dict[PriceKey, tuple[float, LivePrice]] = {}
+        # Prices fetched before the lock for the current call; the only prices used under it.
+        self._fetched: dict[PriceKey, LivePrice] = {}
+        # Last price seen per symbol: values positions when a fetch gets no price.
+        self._last_known: dict[PriceKey, float] = {}
         self._funds_cache: tuple[float, dict[int, Fund]] | None = None
         # History lines written by the current call (fills, expiries, fund executions).
         self._finished: list[dict[str, Any]] = []
@@ -195,7 +216,7 @@ class PaperBroker:
             store=PaperStore(settings.trading_id),
             initial_cash=settings.paper_cash,
             resolve=client._resolve,
-            quote=client.quote,
+            live_prices=client._live_prices,
             list_funds=lambda: client.list_funds(FUND_MARKET_ID),
             session=MarketSession(lambda timeout: client.market_status(timeout=timeout)),
             default_market_id=settings.default_market_id,
@@ -223,25 +244,26 @@ class PaperBroker:
                 self._dirty = False
             return [dict(o) for o in self._sorted_orders() if o["status"] in _ACTIVE]
 
-    def sync(self, *, rest_quotes: bool = True) -> list[dict[str, Any]]:
+    def sync(self, *, check_resting: bool = True) -> list[dict[str, Any]]:
         """Run the normal sync now: expiry, resting fills, due fund orders.
 
         Args:
-            rest_quotes: Check resting limit orders against the REST quote. The
-                paper engine passes False while its price stream is connected
-                (streamed prices fill them) and True only while it is down.
+            check_resting: Check resting limit orders against the live price
+                (``Client.live_price``). The paper engine passes False while its
+                price stream is connected (streamed prices fill them) and True
+                only while it is down.
 
         Returns:
             The history lines it wrote, oldest first.
         """
-        return self._call(lambda now, events: list(self._finished), rest_quotes=rest_quotes)
+        return self._call(lambda now, events: list(self._finished), check_resting=check_resting)
 
     def on_price(self, symbol: str, market_id: int, last: float | None) -> list[dict[str, Any]]:
         """Fill resting limit orders on ``symbol`` that a streamed ``last`` price crosses.
 
         Same rules, fees and history as any other fill, at the limit price. The
         market check runs before the lock (it may read the market status stream);
-        nothing under the lock makes a network call: no REST quote, no fund list.
+        nothing under the lock makes a network call: no price lookup, no fund list.
 
         Returns:
             The history lines of the fills, oldest first.
@@ -294,6 +316,14 @@ class PaperBroker:
     ) -> Order:
         """Place a paper stock order (same arguments as ``Client.place_order``)."""
         resting = False
+        ticker = symbol.strip().upper()
+        priced = qty > 0 and (limit is None or (math.isfinite(limit) and limit > 0))
+
+        def wants(state: dict[str, Any]) -> Iterable[PriceKey]:
+            if not priced or not self._session.is_open(self._clock()):
+                return ()
+            market_id, _ = self._resolve(ticker, None)
+            return ((ticker, market_id),)
 
         def action(now: datetime, events: list[dict[str, str | None]]) -> Order:
             nonlocal resting
@@ -303,7 +333,7 @@ class PaperBroker:
             resting = order["status"] == OPEN
             return self._order_model(order, full=confirm)
 
-        result = self._call(action)
+        result = self._call(action, wants=wants)
         if resting:
             self._note_watcher(result.order_id)
         return result
@@ -312,6 +342,18 @@ class PaperBroker:
         self, order_id: int, qty: int | None = None, price: float | None = None
     ) -> bool:
         """Change the quantity and/or limit price of an open paper stock order."""
+
+        def wants(state: dict[str, Any]) -> Iterable[PriceKey]:
+            order = state.get("orders", {}).get(str(order_id))
+            if (
+                (qty is None and price is None)
+                or not isinstance(order, dict)
+                or order.get("kind") != "stock"
+                or order.get("status") not in _ACTIVE
+                or not self._session.is_open(self._clock())
+            ):
+                return ()
+            return ((order["symbol"], order["market_id"]),)
 
         def action(now: datetime, events: list[dict[str, str | None]]) -> bool:
             order = self._active_order(order_id, "amended")
@@ -327,7 +369,9 @@ class PaperBroker:
             new_price = order["price"] if price is None else price
             if not self._session.is_open(now):
                 raise OrderRejected(MARKET_CLOSED_MESSAGE)
-            quote = self._quote(order["symbol"], order["market_id"])
+            quote = self._price(order["symbol"], order["market_id"])
+            if quote is None:
+                raise OrderRejected(NO_PRICE_MESSAGE.format(symbol=order["symbol"]))
             self._check_band(order["symbol"], new_price, quote)
             if order["side"] == "buy":
                 need = self._buy_need(new_qty, new_price)
@@ -351,7 +395,7 @@ class PaperBroker:
                 self._fill_stock(order, float(order["price"]), now, events)
             return True
 
-        return self._call(action)
+        return self._call(action, wants=wants)
 
     def cancel_order(self, order_id: int) -> bool:
         """Cancel an open paper order (stock or fund)."""
@@ -477,11 +521,13 @@ class PaperBroker:
                 currency=CURRENCY,
             )
 
-        return self._call(action)
+        return self._call(action, wants=_held_symbols)
 
     def positions(self, market_id: int | None = None) -> list[Position]:
         """Paper holdings valued at the latest price (fund holdings included on market 1)."""
-        return self._call(lambda now, events: self._position_rows(self._market(market_id)))
+        return self._call(
+            lambda now, events: self._position_rows(self._market(market_id)), wants=_held_symbols
+        )
 
     def fund_positions(self, market_id: int | None = None) -> list[FundPosition]:
         """Paper fund holdings valued at the latest fund-list price."""
@@ -596,7 +642,7 @@ class PaperBroker:
             self._state = self._fresh_state(float(cash), next_order_id=next_id, now=now)
             self._store.save(self._state)
             self._dirty = False
-            self._quotes.clear()
+            self._prices.clear()
             self._funds_cache = None
             self._store.append_history(
                 {
@@ -610,15 +656,22 @@ class PaperBroker:
         return self.portfolio()
 
     # ------------------------------------------------------------------
-    # Call wrapper: lock, reload, sync, act, save; push events after the lock
+    # Call wrapper: fetch prices, then lock, reload, sync, act, save;
+    # push events after the lock
     # ------------------------------------------------------------------
 
     def _call(
         self,
         action: Callable[[datetime, list[dict[str, str | None]]], _T],
         *,
-        rest_quotes: bool = True,
+        check_resting: bool = True,
+        wants: Callable[[dict[str, Any]], Iterable[PriceKey]] | None = None,
     ) -> _T:
+        # Prices are fetched first, never under the lock: a slow feed must not
+        # block other programs using this account. Under the lock only these
+        # fetched prices are used; whatever changed in between is taken from the
+        # reloaded state (an order filled elsewhere is not filled again).
+        fetched = self._fetch_prices(self._price_keys(check_resting, wants))
         events: list[dict[str, str | None]] = []
         try:
             # Thread lock first, then the file lock: other programs may use this account.
@@ -626,15 +679,69 @@ class PaperBroker:
                 now = self._clock()
                 self._reload()
                 self._finished = []
+                self._fetched = fetched
                 try:
-                    self._sync(now, events, rest_quotes=rest_quotes)
+                    self._sync(now, events, check_resting=check_resting)
                     return action(now, events)
                 finally:
+                    self._fetched = {}
                     if self._dirty:
                         self._store.save(self._state)
                         self._dirty = False
         finally:
             self._dispatch(events)
+
+    def _price_keys(
+        self,
+        check_resting: bool,
+        wants: Callable[[dict[str, Any]], Iterable[PriceKey]] | None,
+    ) -> set[PriceKey]:
+        """Symbols a call needs prices for, read from ``state.json`` (no network)."""
+        if not check_resting and wants is None:
+            return set()
+        loaded = self._store.load()
+        state = loaded if loaded is not None else self._state
+        keys: set[PriceKey] = set()
+        if check_resting:
+            resting = {
+                (str(o["symbol"]), int(o["market_id"]))
+                for o in state.get("orders", {}).values()
+                if o.get("kind") == "stock" and o.get("status") == OPEN
+            }
+            if resting and self._session.is_open(self._clock()):
+                keys |= resting
+        if wants is not None:
+            keys |= set(wants(state))
+        return keys
+
+    def _fetch_prices(self, keys: set[PriceKey]) -> dict[PriceKey, LivePrice]:
+        """Current prices for ``keys``, fetched together (2 s cache); call outside the lock."""
+        if not keys:
+            return {}
+        stamp = self._monotonic()
+        out: dict[PriceKey, LivePrice] = {}
+        missing: list[PriceKey] = []
+        for key in sorted(keys):
+            cached = self._prices.get(key)
+            if cached is not None and 0 <= stamp - cached[0] < QUOTE_CACHE_SECONDS:
+                out[key] = cached[1]
+            else:
+                missing.append(key)
+        if missing:
+            try:
+                fetched = self._live_prices_fn(missing)
+            except Exception as exc:
+                _log.warning("paper_price_failed", symbols=missing, error=type(exc).__name__)
+                fetched = {}
+            for key in missing:
+                price = fetched.get(key)
+                if price is None:
+                    continue
+                self._prices[key] = (stamp, price)
+                out[key] = price
+                if price.last > 0:
+                    self._last_known[key] = price.last
+        return out
 
     def _reload(self) -> None:
         """Replace the in-memory state with ``state.json`` (call under the file lock).
@@ -650,11 +757,11 @@ class PaperBroker:
         self._dirty = False
 
     def _sync(
-        self, now: datetime, events: list[dict[str, str | None]], *, rest_quotes: bool = True
+        self, now: datetime, events: list[dict[str, str | None]], *, check_resting: bool = True
     ) -> None:
         self._drop_old_orders(now)
         self._expire_orders(now, events)
-        if rest_quotes:
+        if check_resting:
             self._fill_resting(now, events)
         self._execute_funds(now, events)
 
@@ -682,11 +789,10 @@ class PaperBroker:
         if not resting or not self._session.is_open(now):
             return
         for order in resting:
-            try:
-                last = self._quote(order["symbol"], order["market_id"]).last
-            except Exception as exc:
-                _log.warning("paper_quote_failed", symbol=order["symbol"], error=type(exc).__name__)
-                continue
+            quote = self._price(order["symbol"], order["market_id"])
+            if quote is None:
+                continue  # no price fetched for it this call (e.g. placed in between)
+            last = quote.last
             if last > 0 and self._crosses(order, last):
                 self._fill_stock(order, float(order["price"]), now, events)
 
@@ -738,7 +844,9 @@ class PaperBroker:
         market_id, stock_id = self._resolve(ticker, None)
         if not self._session.is_open(now):
             raise OrderRejected(MARKET_CLOSED_MESSAGE)
-        quote = self._quote(ticker, market_id)
+        quote = self._price(ticker, market_id)
+        if quote is None:
+            raise OrderRejected(NO_PRICE_MESSAGE.format(symbol=ticker))
         last = quote.last
         if last <= 0:
             raise OrderRejected(f"{ticker} has no last price, so the paper order cannot be priced.")
@@ -828,7 +936,8 @@ class PaperBroker:
             return float(order["price"]) >= last
         return float(order["price"]) <= last
 
-    def _check_band(self, symbol: str, price: float, quote: Quote) -> None:
+    def _check_band(self, symbol: str, price: float, quote: LivePrice) -> None:
+        # Today's band from the stream (m_MinPrice / m_MaxPrice); 0 means unknown.
         if quote.min_price > 0 and price < quote.min_price:
             raise InvalidOrder(
                 f"Limit price {price} EGP is below the minimum allowed "
@@ -982,16 +1091,9 @@ class PaperBroker:
     # Prices
     # ------------------------------------------------------------------
 
-    def _quote(self, symbol: str, market_id: int) -> Quote:
-        """Live quote, cached for 2 seconds (no multi-symbol quote call exists)."""
-        key = (symbol, market_id)
-        stamp = self._monotonic()
-        cached = self._quotes.get(key)
-        if cached is not None and 0 <= stamp - cached[0] < QUOTE_CACHE_SECONDS:
-            return cached[1]
-        quote = self._quote_fn(symbol, market_id)
-        self._quotes[key] = (stamp, quote)
-        return quote
+    def _price(self, symbol: str, market_id: int) -> LivePrice | None:
+        """The price fetched before the lock for this call; None if it has none."""
+        return self._fetched.get((symbol, market_id))
 
     def _fund_map(self) -> dict[int, Fund]:
         """Live fund list keyed by fund ID, cached for 2 seconds."""
@@ -1077,11 +1179,10 @@ class PaperBroker:
         return rows
 
     def _stock_price(self, pos: dict[str, Any]) -> float:
-        try:
-            last = self._quote(pos["symbol"], pos["market_id"]).last
-        except Exception as exc:
-            _log.warning("paper_quote_failed", symbol=pos["symbol"], error=type(exc).__name__)
-            last = 0.0
+        """Fetched price; else the last one seen in this program; else the average cost."""
+        key = (pos["symbol"], pos["market_id"])
+        quote = self._price(*key)
+        last = quote.last if quote is not None else self._last_known.get(key, 0.0)
         return last if last > 0 else float(pos["average_cost"])
 
     def _figures(self, pos: dict[str, Any], price: float, reserved: int) -> dict[str, Any]:

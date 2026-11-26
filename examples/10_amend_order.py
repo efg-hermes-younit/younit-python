@@ -29,8 +29,9 @@ with Client() as client:
     # so it stays open rather than filling immediately, giving us
     # something to amend.
     # ------------------------------------------------------------------
-    quote = client.quote(SYMBOL)
-    initial_price = round(quote.last * 0.95, 1)
+    price = client.live_price(SYMBOL)
+    print(f"Live price: {price.last:.2f} EGP (source: {price.source})")
+    initial_price = round(price.last * 0.95, 1)
 
     print(f"Placing LIMIT BUY: {QUANTITY} x {SYMBOL} @ {initial_price:.2f} EGP (to amend next)")
 
@@ -51,7 +52,7 @@ with Client() as client:
     # Step 2: Amend the order's price and quantity
     # ------------------------------------------------------------------
     profile_id = client.buying_power(SYMBOL).profile_id
-    new_price = round(quote.last * 0.97, 2)  # move closer to market: 1% below
+    new_price = round(price.last * 0.97, 2)  # move closer to market: 1% below
     new_qty = 2
 
     print(f"Amending order {order.order_id}:")

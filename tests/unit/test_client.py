@@ -29,7 +29,7 @@ from younit.exceptions import (
     OrderRejected,
     Unauthorized,
 )
-from younit.models.market_data import StockInfo
+from younit.models.market_data import LivePrice, Quote, StockInfo
 from younit.models.orders import Order
 from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate
 
@@ -1830,6 +1830,109 @@ class TestMarketStatus:
         client.market_status(market_id=7)
 
         assert client.streaming.subscribed_market_id == 7
+
+
+class _FakeLiveStream:
+    """Streaming stand-in for live_price: one update per subscription, or none."""
+
+    def __init__(self, raw: dict[str, str | None] | None) -> None:
+        self.raw = raw
+        self.subscribed: list[tuple[int, str]] = []
+        self.unsubscribed: list[Subscription] = []
+
+    def is_connected(self) -> bool:
+        return True
+
+    def connect(self, timeout: float | None = None) -> None:
+        pass
+
+    def _subscribe_symbol(self, stock_id, symbol, on_update, on_error=None):
+        self.subscribed.append((stock_id, symbol))
+        if self.raw is not None:
+            on_update(SymbolUpdate(self.raw))
+        return Subscription(
+            stream_type="SymbolStatistics", item=f"sy{stock_id}", on_update=on_update
+        )
+
+    def unsubscribe(self, subscription):
+        self.unsubscribed.append(subscription)
+
+
+class TestLivePrice:
+    def _client(self, raw: dict[str, str | None] | None) -> Client:
+        client = Client.__new__(Client)
+        client._resolve = MagicMock(return_value=(1, 649))  # type: ignore[method-assign]
+        client.streaming = _FakeLiveStream(raw)  # type: ignore[assignment]
+        client.quote = MagicMock(  # type: ignore[method-assign]
+            return_value=Quote(
+                stock_id=649, symbol="ATLC", last=5.08, min_price=4.6, max_price=5.6, market_id=1
+            )
+        )
+        return client
+
+    def test_takes_the_first_stream_update_then_unsubscribes(self) -> None:
+        client = self._client(
+            {
+                "m_LastTradePrice": "5.31",
+                "m_BidPrice": "5.30",
+                "m_AskPrice": "5.32",
+                "m_MinPrice": "4.58",
+                "m_MaxPrice": "5.58",
+                "m_ReferencePrice": "5.08",
+                "m_StockName": "Atlas",
+            }
+        )
+        price = client.live_price("atlc")
+        assert price == LivePrice(
+            symbol="ATLC",
+            name="Atlas",
+            stock_id=649,
+            market_id=1,
+            last=5.31,
+            bid=5.30,
+            ask=5.32,
+            min_price=4.58,
+            max_price=5.58,
+            previous_close=5.08,
+            source="stream",
+        )
+        assert client.streaming.subscribed == [(649, "ATLC")]  # type: ignore[attr-defined]
+        assert len(client.streaming.unsubscribed) == 1  # type: ignore[attr-defined]
+        client.quote.assert_not_called()  # type: ignore[attr-defined]
+
+    def test_falls_back_to_the_rest_quote_with_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            client_module._log, "warning", lambda event, **_kw: warnings.append(event)
+        )
+        client = self._client(None)  # no update arrives
+        started = time.monotonic()
+        price = client.live_price("ATLC", timeout=0.05)
+        assert time.monotonic() - started < 2
+        assert (price.source, price.last, price.min_price, price.max_price) == (
+            "rest",
+            5.08,
+            4.6,
+            5.6,
+        )
+        assert price.previous_close is None
+        assert warnings == [client_module.LIVE_PRICE_FALLBACK_MESSAGE]
+        assert len(client.streaming.unsubscribed) == 1  # type: ignore[attr-defined]
+
+    def test_several_symbols_are_fetched_together(self) -> None:
+        client = self._client({"m_LastTradePrice": "5.31"})
+        client._resolve = MagicMock(  # type: ignore[method-assign]
+            side_effect=lambda symbol, market_id: (1, {"ATLC": 649, "COMI": 101}[symbol])
+        )
+        prices = client._live_prices([("ATLC", 1), ("COMI", 1)])
+        assert {key: p.source for key, p in prices.items()} == {
+            ("ATLC", 1): "stream",
+            ("COMI", 1): "stream",
+        }
+        assert client.streaming.subscribed == [(649, "ATLC"), (101, "COMI")]  # type: ignore[attr-defined]
+        assert len(client.streaming.unsubscribed) == 2  # type: ignore[attr-defined]
 
 
 class _FakeStreamingClientForGetTopMovers:

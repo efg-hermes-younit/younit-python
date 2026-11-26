@@ -117,7 +117,7 @@ class StreamingClient:
     # Connection management
     # ------------------------------------------------------------------
 
-    def connect(self) -> None:
+    def connect(self, timeout: float | None = None) -> None:
         """Connect to the Lightstreamer server.
 
         Blocks until the connection is established or raises
@@ -127,19 +127,23 @@ class StreamingClient:
         You only need to call it explicitly if you want to pre-warm the
         connection before subscribing.
 
+        Args:
+            timeout: Seconds to wait; defaults to ``_CONNECT_TIMEOUT`` (30 s).
+
         Raises:
             ConnectionFailed: If the connection cannot be established within
-                ``_CONNECT_TIMEOUT`` seconds.
+                the timeout.
         """
+        wait = _CONNECT_TIMEOUT if timeout is None else timeout
         with self._lock:
             if self._connected:
                 return
             self._connect_event.clear()
             self._do_connect()
 
-        if not self._connect_event.wait(timeout=_CONNECT_TIMEOUT):
+        if not self._connect_event.wait(timeout=wait):
             raise ConnectionFailed(
-                f"Lightstreamer connection timed out after {_CONNECT_TIMEOUT}s. "
+                f"Lightstreamer connection timed out after {wait}s. "
                 f"Check network connectivity to {self._streaming_url}.",
                 status="TIMEOUT",
             )
@@ -218,14 +222,37 @@ class StreamingClient:
             )
         """
         stock_id = self._symbol_resolver(symbol)
-        item = f"sy{stock_id}"
+        return self._subscribe_symbol(stock_id, symbol.strip().upper(), on_update, on_error)
+
+    def _subscribe_symbol(
+        self,
+        stock_id: int,
+        symbol: str,
+        on_update: Callable[[SymbolUpdate], None],
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> Subscription:
+        """SymbolStatistics subscription by stock ID.
+
+        Updates that leave ``symbol``, ``stock_id`` or ``name`` empty get them
+        from the subscription (the name from an earlier update on it).
+        """
+        names: list[str] = []
 
         def _callback(raw: dict[str, str | None]) -> None:
-            on_update(SymbolUpdate(raw))
+            update = SymbolUpdate(raw)
+            if update.stock_id is None:
+                update.stock_id = stock_id
+            if not update.symbol:
+                update.symbol = symbol
+            if update.name:
+                names[:] = [update.name]
+            elif names:
+                update.name = names[0]
+            on_update(update)
 
         return self.subscribe_raw(
             mode=_MODE_MERGE,
-            item=item,
+            item=f"sy{stock_id}",
             fields=SYMBOL_FIELDS,
             on_update=_callback,
             on_error=on_error,

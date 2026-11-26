@@ -66,6 +66,9 @@ from younit.exceptions import (
 from younit.exceptions import (
     Unauthorized as Unauthorized,
 )
+from younit.models.market_data import (
+    LivePrice as LivePrice,
+)
 from younit.models.streaming import (
     IndexUpdate as IndexUpdate,
 )
@@ -113,6 +116,8 @@ __all__ = [  # noqa: RUF022 — grouped by category, not alphabetically
     "StreamingError",
     "ConnectionFailed",
     "SubscriptionFailed",
+    # Market data models
+    "LivePrice",
     # Streaming models
     "Subscription",
     "SymbolUpdate",

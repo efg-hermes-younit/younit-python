@@ -10,6 +10,22 @@ The market is open **Sunday to Thursday, 10:00 to 14:30 Cairo time**, except pub
 client.market_status()
 ```
 
+## Which price to use
+
+| You need | Use |
+|---|---|
+| The current price | `client.live_price(symbol)`: the first update from the live feed. It also has today's allowed price range (`min_price`, `max_price`), the best bid and ask and the previous close. `source` is `"stream"`, or `"rest"` if the feed did not answer in time (then the price may be the previous close). |
+| The allowed price range and the trading flags | `client.quote(symbol)`. Its `last` can be the previous close during market hours; do not use it as the current price. |
+| Past days | `client.historical_prices(...)`. The daily `open` is the previous day's close, not the first trade. |
+| Today's real open and intraday candles | The trade tape: `client.streaming.subscribe_trades` (`examples/19_streaming_trades.py`). |
+
+```python
+price = client.live_price("COMI")
+print(price.last, price.source, price.min_price, price.max_price)
+```
+
+On the streaming quote (`SymbolUpdate`), `open` is also the previous close, and `previous_close` is the previous session's close.
+
 ## Quotes: a snapshot
 
 ```python
@@ -17,7 +33,7 @@ quote = client.quote("COMI")
 print(quote.last, quote.min_price, quote.max_price)
 ```
 
-A quote is a one-off snapshot. **During market hours it can show the previous close instead of the live price.** For live prices, use streaming.
+A quote is a one-off snapshot. **During market hours `quote().last` can be the previous close instead of the current price.** For the current price, use `live_price()` or streaming.
 
 Quotes count toward the reads limit (200 per minute). Asking for a quote in a loop wastes the limit; see [rate limits](rate-limits.md).
 

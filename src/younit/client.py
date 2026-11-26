@@ -24,6 +24,7 @@ Or use environment variables (recommended for production)::
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
@@ -60,12 +61,12 @@ from younit.enums import (
     OrderVia,
     SubOrderVia,
 )
-from younit.exceptions import APIError, ConfigError, OrderRejected
+from younit.exceptions import APIError, ConfigError, EFGError, OrderRejected, StreamingError
 from younit.http import BearerTokenAuth, build_default_headers, build_httpx_client, raise_for_status
 from younit.logging import configure_logging, get_logger
 from younit.models.account import AccountInfo
 from younit.models.funds import Fund, FundOrderHistoryEntry, FundPerformance
-from younit.models.market_data import HistoricalCandle, Quote, StockInfo
+from younit.models.market_data import HistoricalCandle, LivePrice, Quote, StockInfo
 from younit.models.orders import FundOrderRequest, Order, OrderHistoryEntry, OrderRequest
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
 from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate, TopMover
@@ -76,6 +77,10 @@ from younit.symbols import SymbolCache
 _log = get_logger(__name__)
 
 PAPER_TRADING_LOG_LINE = "PAPER TRADING: orders are simulated locally, no real orders are sent."
+LIVE_PRICE_FALLBACK_MESSAGE = (
+    "live_price: no streaming update in time, using the REST quote; "
+    "the price may be the previous close."
+)
 
 # Same Africa/Cairo convention used for datetime parsing elsewhere in the SDK
 # (see models/funds.py, models/market_data.py).
@@ -936,12 +941,13 @@ class Client:
     def quote(self, symbol: str, market_id: int | None = None) -> Quote:
         """Get the current price snapshot for a stock.
 
-        Fetches live trading parameters including last price, min/max allowed
-        order prices, intraday flag, and T+1 settlement flag.
+        Fetches the trading parameters: last price, min/max allowed order
+        prices, intraday flag, and T+1 settlement flag.
 
-        During market hours the REST snapshot can still show the previous
-        close as the price. For live prices use streaming
-        (``client.streaming.subscribe_quote``).
+        ``quote().last`` can be the previous close during market hours. For
+        the current price use :meth:`live_price` (or streaming,
+        ``client.streaming.subscribe_quote``). Use ``quote`` for the price
+        band and the trading flags.
 
         Args:
             symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
@@ -972,6 +978,149 @@ class Client:
             quote.market_id = resolved_market
         quote.market_name = MARKET_NAMES.get(quote.market_id)
         return quote
+
+    def live_price(
+        self, symbol: str, timeout: float = 3.0, *, market_id: int | None = None
+    ) -> LivePrice:
+        """Get the current price of a stock from the live feed.
+
+        Opens a one-off streaming quote subscription, takes the first update
+        and unsubscribes. Use this instead of :meth:`quote` whenever you need
+        the current price: ``quote().last`` can be the previous close during
+        market hours. Streaming does not count toward the API rate limits.
+
+        If no update arrives within ``timeout`` seconds (connection included),
+        it falls back to :meth:`quote` with ``source="rest"`` and logs a
+        warning that the price may be the previous close.
+
+        Args:
+            symbol: Ticker symbol (e.g. ``"COMI"``).
+            timeout: Seconds to wait for the live feed. Default 3.
+            market_id: Market to resolve the ticker in (see :meth:`quote`).
+
+        Returns:
+            :class:`~younit.models.market_data.LivePrice` with ``last``,
+            ``bid``, ``ask``, today's ``min_price``/``max_price``,
+            ``previous_close`` and ``source`` (``"stream"`` or ``"rest"``).
+
+        Raises:
+            InvalidSymbol: If the ticker is not found.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
+            APIError: On HTTP error in the REST fallback.
+        """
+        key = (symbol, market_id)
+        return self._live_prices([key], timeout, strict=True)[key]
+
+    def _live_prices(
+        self,
+        requests: Sequence[tuple[str, int | None]],
+        timeout: float = 3.0,
+        *,
+        strict: bool = False,
+    ) -> dict[tuple[str, int | None], LivePrice]:
+        """Current prices for several ``(symbol, market_id)`` pairs, fetched together.
+
+        Subscribes to all of them at once, waits up to ``timeout`` for every
+        first update, then unsubscribes. Pairs without an update fall back to
+        the REST quote (one warning per call). With ``strict=False`` a pair that
+        cannot be resolved or priced is left out of the result; with
+        ``strict=True`` its error is raised.
+        """
+        targets: dict[tuple[str, int | None], tuple[str, int, int]] = {}
+        for key in dict.fromkeys(requests):
+            symbol, market_id = key
+            try:
+                resolved_market, stock_id = self._resolve(symbol, market_id)
+            except EFGError as exc:
+                if strict:
+                    raise
+                _log.warning("live_price_unresolved", symbol=symbol, error=type(exc).__name__)
+                continue
+            targets[key] = (symbol.strip().upper(), resolved_market, stock_id)
+
+        updates: dict[tuple[str, int | None], SymbolUpdate] = {}
+        guard = threading.Lock()
+        all_arrived = threading.Event()
+
+        def _collector(key: tuple[str, int | None]) -> Callable[[SymbolUpdate], None]:
+            def _on_update(update: SymbolUpdate) -> None:
+                with guard:
+                    if key in updates:
+                        return
+                    updates[key] = update
+                    if len(updates) >= len(targets):
+                        all_arrived.set()
+
+            return _on_update
+
+        subs: list[Subscription] = []
+        if targets:
+            deadline = time.monotonic() + max(timeout, 0.0)
+            try:
+                if not self.streaming.is_connected():
+                    self.streaming.connect(timeout=max(deadline - time.monotonic(), 0.01))
+                for key, (ticker, _market, stock_id) in targets.items():
+                    subs.append(self.streaming._subscribe_symbol(stock_id, ticker, _collector(key)))
+                all_arrived.wait(max(deadline - time.monotonic(), 0.0))
+            except StreamingError as exc:
+                _log.debug("live_price_stream_failed", error=type(exc).__name__)
+            finally:
+                for sub in subs:
+                    try:
+                        self.streaming.unsubscribe(sub)
+                    except StreamingError as exc:
+                        _log.debug("live_price_unsubscribe_failed", error=type(exc).__name__)
+
+        result: dict[tuple[str, int | None], LivePrice] = {}
+        with guard:
+            arrived = dict(updates)
+        for key, (ticker, resolved_market, stock_id) in targets.items():
+            update = arrived.get(key)
+            if update is None:
+                continue
+            last = update.last if update.last is not None else update.previous_close
+            result[key] = LivePrice(
+                symbol=ticker,
+                name=update.name,
+                stock_id=stock_id,
+                market_id=resolved_market,
+                last=last or 0.0,
+                bid=update.bid,
+                ask=update.ask,
+                min_price=update.min_price or 0.0,
+                max_price=update.max_price or 0.0,
+                previous_close=update.previous_close,
+                source="stream",
+            )
+
+        missing = [key for key in targets if key not in result]
+        if missing:
+            _log.warning(
+                LIVE_PRICE_FALLBACK_MESSAGE,
+                symbols=[targets[key][0] for key in missing],
+                timeout=timeout,
+            )
+        for key in missing:
+            ticker, resolved_market, stock_id = targets[key]
+            try:
+                quote = self.quote(ticker, resolved_market)
+            except EFGError as exc:
+                if strict:
+                    raise
+                _log.warning("live_price_quote_failed", symbol=ticker, error=type(exc).__name__)
+                continue
+            result[key] = LivePrice(
+                symbol=ticker,
+                name=quote.name,
+                stock_id=quote.stock_id if quote.stock_id is not None else stock_id,
+                market_id=quote.market_id if quote.market_id is not None else resolved_market,
+                last=quote.last,
+                min_price=quote.min_price,
+                max_price=quote.max_price,
+                source="rest",
+            )
+        return result
 
     def stock_info(self, symbol: str, market_id: int | None = None) -> Quote:
         """Get detailed trading information for a stock.

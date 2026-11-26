@@ -27,10 +27,10 @@ from younit.enums import OperationType
 from younit.exceptions import ConfigError, InsufficientFunds, InvalidOrder, NotFound, OrderRejected
 from younit.http import PaperGuardClient, build_httpx_client
 from younit.models.funds import Fund
-from younit.models.market_data import Quote
+from younit.models.market_data import LivePrice
 from younit.models.orders import Order, OrderHistoryEntry
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
-from younit.models.streaming import OrderUpdate
+from younit.models.streaming import OrderUpdate, Subscription
 from younit.paper import FeeModel, PaperAccountBusy, PaperTradingGuardError
 from younit.paper import broker as broker_module
 from younit.paper import session as session_module
@@ -71,13 +71,19 @@ class Ticker:
 
 
 class Market:
-    """Stand-in for live market data: quotes and the fund list."""
+    """Stand-in for live market data: live prices and the fund list."""
 
-    STOCKS: ClassVar[dict[str, int]] = {"COMI": 101, "HRHO": 102}
+    STOCKS: ClassVar[dict[str, int]] = {
+        "COMI": 101,
+        "HRHO": 102,
+        "ETEL": 103,
+        "SWDY": 104,
+        "ABUK": 105,
+    }
 
     def __init__(self) -> None:
-        self.quotes = {
-            symbol: Quote(
+        self.prices = {
+            symbol: LivePrice(
                 stock_id=stock_id,
                 symbol=symbol,
                 name=f"{symbol} Co",
@@ -85,22 +91,34 @@ class Market:
                 min_price=90.0,
                 max_price=110.0,
                 market_id=1,
+                source="stream",
             )
             for symbol, stock_id in self.STOCKS.items()
         }
         self.funds = [Fund(fund_id=FUND_ID, name="Gold Fund", nav=24.0)]
+        self.fetches: list[list[tuple[str, int]]] = []
+        # Set by a test: (store) checked on every fetch; True if its lock was held.
+        self.watch_store: PaperStore | None = None
+        self.fetched_under_lock = False
+        self.before_fetch: Callable[[], object] | None = None
 
     def resolve(self, symbol: str, market_id: int | None) -> tuple[int, int]:
         return 1, self.STOCKS[symbol.upper()]
 
-    def quote(self, symbol: str, market_id: int | None) -> Quote:
-        return self.quotes[symbol]
+    def live_prices(self, keys: list[tuple[str, int]]) -> dict[tuple[str, int], LivePrice]:
+        self.fetches.append(list(keys))
+        if self.watch_store is not None and self.watch_store._file_lock.is_locked:
+            self.fetched_under_lock = True
+        if self.before_fetch is not None:
+            hook, self.before_fetch = self.before_fetch, None
+            hook()
+        return {key: self.prices[key[0]] for key in keys}
 
     def list_funds(self) -> list[Fund]:
         return self.funds
 
     def set_last(self, symbol: str, last: float) -> None:
-        self.quotes[symbol] = self.quotes[symbol].model_copy(update={"last": last})
+        self.prices[symbol] = self.prices[symbol].model_copy(update={"last": last})
 
     def set_nav(self, nav: float) -> None:
         self.funds = [Fund(fund_id=FUND_ID, name="Gold Fund", nav=nav)]
@@ -119,7 +137,7 @@ def make_broker(
         store=PaperStore("acct", root=root),
         initial_cash=cash,
         resolve=market.resolve,
-        quote=market.quote,
+        live_prices=market.live_prices,
         list_funds=market.list_funds,
         session=session or MarketSession(),
         fund_rules=fund_rules,
@@ -647,18 +665,21 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from younit.enums import OperationType
-from younit.models.market_data import Quote
+from younit.models.market_data import LivePrice
 from younit.paper.broker import PaperBroker
 from younit.paper.session import MarketSession
 from younit.paper.store import PaperStore
 
 root, orders = Path(sys.argv[1]), int(sys.argv[2])
-quote = Quote(stock_id=101, symbol="COMI", last=100.0, min_price=90.0, max_price=110.0, market_id=1)
+price = LivePrice(
+    stock_id=101, symbol="COMI", last=100.0, min_price=90.0, max_price=110.0, market_id=1,
+    source="stream",
+)
 broker = PaperBroker(
     store=PaperStore("acct", root=root),
     initial_cash=100_000.0,
     resolve=lambda symbol, market_id: (1, 101),
-    quote=lambda symbol, market_id: quote,
+    live_prices=lambda keys: {key: price for key in keys},
     list_funds=lambda: [],
     session=MarketSession(),
     clock=lambda: datetime(2026, 11, 18, 11, tzinfo=ZoneInfo("Africa/Cairo")),
@@ -735,7 +756,7 @@ class TestSharedAccount:
             store=PaperStore("acct", root=tmp_path, lock_timeout=0.2),
             initial_cash=100_000.0,
             resolve=market.resolve,
-            quote=market.quote,
+            live_prices=market.live_prices,
             list_funds=market.list_funds,
             session=MarketSession(),
             clock=clock,
@@ -771,6 +792,72 @@ class TestSharedAccount:
         assert state["positions"]["101"]["quantity"] == 2 * per_process
         assert state["cash"] == pytest.approx(100_000 - 2 * per_process * 102)
         assert state["next_order_id"] == -2 * per_process - 1
+
+
+class TestPricesOutsideTheLock:
+    def test_portfolio_fetches_all_held_prices_together_before_the_lock(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        broker = make_broker(tmp_path, clock, market)
+        market.watch_store = broker._store
+        symbols = ["COMI", "HRHO", "ETEL", "SWDY", "ABUK"]
+        for symbol in symbols:
+            broker.place_order(symbol, 1, OperationType.BUY)
+        for symbol in symbols:
+            market.set_last(symbol, 120.0)
+        market.fetches.clear()
+
+        summary = broker.portfolio()
+
+        assert market.fetches == [sorted((s, 1) for s in symbols)]  # one fetch, all five
+        assert market.fetched_under_lock is False
+        assert summary.total_stocks == 5 * 120.0
+
+    def test_order_filled_elsewhere_after_the_fetch_is_not_filled_again(
+        self, tmp_path: Path, clock: Clock
+    ) -> None:
+        market_a = Market()
+        a = make_broker(tmp_path, clock, market_a)
+        b = make_broker(tmp_path, clock, Market())
+        order_id = a.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
+        market_a.set_last("COMI", 94.0)
+        # Another program fills the order after A fetched its price, before A locks.
+        market_a.before_fetch = lambda: b.on_price("COMI", 1, 94.0)
+
+        a.list_orders()
+
+        assert market_a.before_fetch is None  # the other program ran between fetch and lock
+        assert len(_fills(tmp_path)) == 1
+        assert a.get_order(order_id or 0).status_text == "Filled"
+        assert a.positions()[0].quantity == 1
+        assert a.portfolio().total_cash == 100_000 - 95 - 2
+
+    def test_two_calls_in_a_row_fetch_once(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        mono = Mono()
+        broker = PaperBroker(
+            store=PaperStore("acct", root=tmp_path),
+            initial_cash=100_000.0,
+            resolve=market.resolve,
+            live_prices=market.live_prices,
+            list_funds=market.list_funds,
+            session=MarketSession(),
+            clock=clock,
+            monotonic=mono,
+        )
+        broker.place_order("COMI", 1, OperationType.BUY, limit=95.0)
+        mono.value += 5
+        market.fetches.clear()
+
+        broker.list_orders()
+        mono.value += 1
+        broker.portfolio()
+        assert market.fetches == [[("COMI", 1)]]
+
+        mono.value += 2.5
+        broker.list_orders()
+        assert len(market.fetches) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -864,7 +951,7 @@ class TestRestingOrderNotice:
 
 
 class TestPaperEngine:
-    def test_a_cross_fills_once_never_twice_without_a_rest_quote(
+    def test_a_cross_fills_once_never_twice_without_a_price_lookup(
         self, broker: PaperBroker, tmp_path: Path
     ) -> None:
         order_id = broker.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
@@ -874,10 +961,10 @@ class TestPaperEngine:
         assert set(stream.subs) == {101}
         assert "1 open orders, watching 1 symbols" in lines[0]
 
-        def no_rest_quote(symbol: str, market_id: int | None) -> Quote:
-            raise AssertionError("on_price must not call the REST quote")
+        def no_lookup(keys: list[tuple[str, int]]) -> dict[tuple[str, int], LivePrice]:
+            raise AssertionError("on_price must not look up a price")
 
-        broker._quote_fn = no_rest_quote
+        broker._live_prices_fn = no_lookup
         stream.push(101, 96.0)  # no cross
         stream.push(101, 94.0)
         stream.push(101, 93.0)
@@ -1014,24 +1101,18 @@ class TestPaperEngine:
         assert any("reconnected" in line for line in lines)
         engine.stop()
 
-    def test_30s_sync_uses_the_rest_quote_only_while_the_stream_is_down(
+    def test_30s_sync_checks_the_live_price_only_while_the_stream_is_down(
         self, broker: PaperBroker, market: Market
     ) -> None:
         order_id = broker.place_order("COMI", 1, OperationType.BUY, limit=95.0).order_id
-        quote_calls: list[str] = []
-
-        def counting_quote(symbol: str, market_id: int | None) -> Quote:
-            quote_calls.append(symbol)
-            return market.quote(symbol, market_id)
-
-        broker._quote_fn = counting_quote
+        market.fetches.clear()
         stream, mono, lines = FakeStream(), Mono(), []
         engine = make_engine(broker, stream, mono, lines)
         engine.start()
         market.set_last("COMI", 94.0)  # crossed, but not streamed
         mono.value += 30  # refresh and 30 s sync due, stream connected
         engine.step()
-        assert quote_calls == []
+        assert market.fetches == []
         state = json.loads(broker.account_dir.joinpath("state.json").read_text("utf-8"))
         assert state["orders"][str(order_id)]["status"] == "Open"  # read without an SDK call
 
@@ -1039,7 +1120,7 @@ class TestPaperEngine:
         stream.fail = True  # stays down: resubscribing fails
         mono.value += 30
         engine.step()
-        assert quote_calls == ["COMI"]
+        assert market.fetches == [[("COMI", 1)]]
         assert f"Filled {order_id}: Buy 1 COMI at 95.00 EGP" in lines[-1]
         engine.stop()
 
@@ -1164,6 +1245,29 @@ def live_routes(respx_mock: respx.MockRouter) -> respx.MockRouter:
     return respx_mock
 
 
+STREAM_COMI = {
+    "m_SymbolID": "101",
+    "m_ShortName": "COMI",
+    "m_StockName": "Commercial International Bank",
+    "m_LastTradePrice": "100",
+    "m_MinPrice": "90",
+    "m_MaxPrice": "110",
+    "m_ReferencePrice": "99",
+}
+
+
+def stream_prices(client: Client, raw_by_item: dict[str, dict[str, str | None]]) -> None:
+    """Fake the live feed: each SymbolStatistics subscription gets one update at once."""
+
+    def subscribe_raw(mode: str, item: str, fields: list[str], on_update: Any, **_kw: Any) -> Any:
+        if item in raw_by_item:
+            on_update(dict(raw_by_item[item]))
+        return Subscription(stream_type="SymbolStatistics", item=item, on_update=on_update)
+
+    client.streaming.is_connected = lambda: True  # type: ignore[method-assign]
+    client.streaming.subscribe_raw = subscribe_raw  # type: ignore[method-assign]
+
+
 def make_client(clock: Clock) -> Client:
     client = Client(
         trading_id=conf.FAKE_TRADING_ID,
@@ -1178,11 +1282,31 @@ def make_client(clock: Clock) -> Client:
     assert broker is not None
     broker._session = MarketSession()  # clock rules only: no market status stream in tests
     broker._clock = clock
+    stream_prices(client, {"sy101": STREAM_COMI})
     return client
 
 
 @pytest.mark.usefixtures("state_dir", "live_routes")
 class TestClientPaperMode:
+    def test_market_fill_uses_the_live_price_not_the_rest_quote(
+        self, clock: Clock, live_routes: respx.MockRouter
+    ) -> None:
+        client = make_client(clock)
+        stream_prices(client, {"sy101": {**STREAM_COMI, "m_LastTradePrice": "102"}})
+        order = client.buy_market("COMI", 10)  # REST quote says 100 (previous close)
+        assert client.get_order(order.order_id or 0).average_price == 102.0  # type: ignore[attr-defined]
+        assert client.portfolio().total_cash == 500_000 - 1_020 - 2
+        assert not any("stock-trading-info" in str(c.request.url) for c in live_routes.calls)
+
+    def test_band_check_uses_the_streams_min_and_max(self, clock: Clock) -> None:
+        client = make_client(clock)
+        stream_prices(client, {"sy101": {**STREAM_COMI, "m_MinPrice": "95", "m_MaxPrice": "105"}})
+        with pytest.raises(InvalidOrder, match=r"maximum allowed price 105\.0"):
+            client.buy_limit("COMI", 1, 106.0)  # inside the REST band (90-110)
+        with pytest.raises(InvalidOrder, match=r"minimum allowed price 95\.0"):
+            client.buy_limit("COMI", 1, 94.0)
+        assert client.buy_limit("COMI", 1, 105.0).status_text == "Filled"
+
     def test_reads_return_live_models_with_paper_data(self, clock: Clock) -> None:
         client = make_client(clock)
         assert client.paper_trading is True

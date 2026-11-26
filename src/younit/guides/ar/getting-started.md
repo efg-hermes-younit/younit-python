@@ -86,7 +86,7 @@ with Client() as client:
 from younit import Client
 
 with Client() as client:
-    last = client.quote("COMI").last
+    last = client.live_price("COMI").last
     order = client.buy_limit("COMI", qty=1, price=round(last * 0.95, 2))
     print(order)
     print("Cancelled:", client.cancel_order(order.order_id))

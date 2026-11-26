@@ -30,6 +30,28 @@ Defined in [market_data.py](../src/younit/models/market_data.py) as a Pydantic `
 | `market_id` | `int \| None` | `marketId` | Market identifier (1 = EGX, 18 = NILEX). |
 | `market_name` | `str \| None` | *(none)* | Short market name from `younit.enums.MARKET_NAMES` (`"EGX"`, `"NILEX"`); None for an unlisted market. |
 
+`last` can be the previous close during market hours; for the current price use `client.live_price()`.
+
+## LivePrice
+
+The current price of a stock. Returned by `client.live_price()`: the first update of a one-off streaming quote subscription, or the REST quote if no update arrives in time.
+
+Defined in [market_data.py](../src/younit/models/market_data.py) as a Pydantic `BaseModel`.
+
+| Field | Type | Description |
+|---|---|---|
+| `symbol` | `str` | Ticker symbol. |
+| `name` | `str \| None` | Company name, if known. |
+| `stock_id` | `int \| None` | Internal stock identifier. |
+| `market_id` | `int \| None` | Market identifier (1 = EGX, 18 = NILEX). |
+| `last` | `float` | Last traded price in EGP (the previous close if there has been no trade yet today). |
+| `bid` | `float \| None` | Best bid price in EGP (None from REST). |
+| `ask` | `float \| None` | Best ask price in EGP (None from REST). |
+| `min_price` | `float` | Lowest allowed order price today in EGP (0.0 if unknown). |
+| `max_price` | `float` | Highest allowed order price today in EGP (0.0 if unknown). |
+| `previous_close` | `float \| None` | Previous session's closing price in EGP (None from REST). |
+| `source` | `"stream" \| "rest"` | Where the price came from; `"rest"` may be the previous close. |
+
 ## StockInfo
 
 Detailed stock metadata as returned by market listings. Returned by `client.list_stocks()`, `client.top_gainers()`, `client.top_losers()`, `client.trending_stocks()`, and `client.search_stocks()` (the latter searches every configured market and only populates `stock_id`/`symbol`/`market_id`/`market_name`, all other fields default).
@@ -337,7 +359,7 @@ Defined in [streaming.py](../src/younit/models/streaming.py).
 
 ### SymbolUpdate
 
-Live price update for a single stock (SymbolStatistics stream). Delivered to callbacks passed to `client.streaming.subscribe_quote()`.
+Live price update for a single stock (SymbolStatistics stream). Delivered to callbacks passed to `client.streaming.subscribe_quote()`, which fills an empty `symbol`, `stock_id` and `name` from the subscription.
 
 Plain class with `__slots__`, defined in [streaming.py](../src/younit/models/streaming.py). Any field not included in a given update is `None` (Lightstreamer only sends changed fields after the initial snapshot).
 
@@ -347,10 +369,13 @@ Plain class with `__slots__`, defined in [streaming.py](../src/younit/models/str
 | `symbol` | `str \| None` | EGX ticker symbol. |
 | `name` | `str \| None` | Company name. |
 | `last` | `float \| None` | Last traded price in EGP. |
-| `open` | `float \| None` | Opening price in EGP. |
-| `close` | `float \| None` | Previous close price in EGP. |
+| `open` | `float \| None` | `m_OpenPrice`. On this feed it equals the previous close, not the first trade of the day. |
+| `previous_close` | `float \| None` | Previous session's closing price in EGP (`m_ReferencePrice`, or `m_adjustedYestClose` when empty). |
+| `session_close` | `float \| None` | `m_ClosePrice`: today's closing price as calculated by the exchange so far. Not the previous close. |
 | `high` | `float \| None` | Intraday high in EGP. |
 | `low` | `float \| None` | Intraday low in EGP. |
+| `min_price` | `float \| None` | Lowest allowed order price today in EGP (`m_MinPrice`). |
+| `max_price` | `float \| None` | Highest allowed order price today in EGP (`m_MaxPrice`). |
 | `bid` | `float \| None` | Best bid price in EGP. |
 | `bid_volume` | `int \| None` | Best bid volume (shares). |
 | `ask` | `float \| None` | Best ask price in EGP. |

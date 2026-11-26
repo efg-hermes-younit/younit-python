@@ -31,7 +31,8 @@ with Client() as client:
 
 | Method | What it does |
 |---|---|
-| `client.quote(symbol)` | Price snapshot: last price and the allowed order price range. `client.stock_info(symbol)` is the same. |
+| `client.quote(symbol)` | Price snapshot: the allowed order price range and trading flags. Its `last` can be the previous close during market hours. `client.stock_info(symbol)` is the same. |
+| `client.live_price(symbol, timeout=3.0)` | The current price from the live feed (`LivePrice`: `last`, `bid`, `ask`, `min_price`, `max_price`, `previous_close`, `source`). Falls back to `quote` (`source="rest"`) if the feed does not answer in time. |
 | `client.historical_prices(symbol, period, date_from, date_to)` | OHLCV candles. `period` is the candle size (`ChartPeriod.DAY`, `WEEK`, `MONTH`, `YEAR`); dates are `"YYYY-MM-DD"`. |
 | `client.list_stocks(market_id)` | Every security on a market. |
 | `client.search_stocks(query)` | Stocks whose ticker symbol contains `query` (any letter case), in every market. |

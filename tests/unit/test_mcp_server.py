@@ -762,7 +762,7 @@ class TestQuoteToolDescriptions:
         assert tool is not None
         assert (
             "This is a snapshot and can show the previous close during market hours. For "
-            "the live price, today's change or volume, use streaming_quote."
+            "the current price, today's change or volume, use streaming_quote."
         ) in " ".join(tool.description.split())
 
     def test_streaming_quote_lists_only_fields_it_returns(self) -> None:
@@ -778,5 +778,6 @@ class TestQuoteToolDescriptions:
         result = mcp_server.streaming_quote("COMI", timeout_seconds=1)
         assert result is not None
         described = _described_fields("streaming_quote")
-        assert {"last", "change", "change_pct", "volume"} <= described
+        assert {"last", "previous_close", "change", "change_pct", "volume"} <= described
         assert described <= set(result)
+        assert "session_close" not in result and "close" not in result

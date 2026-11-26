@@ -100,6 +100,8 @@ STREAMING_ORDERS_MAX_TIMEOUT = 30.0
 # market_status and streaming_quote waits are kept within these bounds (seconds).
 TOOL_MIN_TIMEOUT = 1.0
 TOOL_MAX_TIMEOUT = 30.0
+# SymbolUpdate fields left out of streaming_quote results.
+_STREAMING_QUOTE_HIDDEN = frozenset({"session_close"})
 PAPER_INSTRUCTIONS = (
     "PAPER TRADING is on: orders are simulated locally with a paper account; "
     "no real orders are sent."
@@ -457,10 +459,10 @@ def _with_live_status(
 def quote(symbol: str) -> dict[str, Any]:
     """Get the current price snapshot for an EGX-listed stock.
 
-    Use this to get the price, the allowed order price range (min/max prices in
-    EGP) and trading flags before placing an order.
+    Use this for the allowed order price range (min/max prices in EGP) and the
+    trading flags before placing an order.
     This is a snapshot and can show the previous close during market hours.
-    For the live price, today's change or volume, use streaming_quote.
+    For the current price, today's change or volume, use streaming_quote.
 
     Args:
         symbol: EGX ticker code (e.g. "COMI" for Commercial International Bank,
@@ -471,7 +473,8 @@ def quote(symbol: str) -> dict[str, Any]:
         - stock_id: Internal stock identifier
         - symbol: Ticker code
         - name: Stock name
-        - last: Last price in EGP (can be the previous close during market hours)
+        - last: Last price in EGP. Can be the previous close during market
+          hours; for the current price use streaming_quote
         - min_price: Minimum allowed limit order price in EGP
         - max_price: Maximum allowed limit order price in EGP
         - is_intraday: True if T+0 intraday trading is supported
@@ -1054,7 +1057,8 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
     """Get a single real-time price snapshot for an EGX stock via the live feed.
 
     Connects to the Lightstreamer streaming feed, waits for the first live
-    update, and returns it. More current than quote() which is a REST snapshot.
+    update, and returns it. Use this for the current price: quote() is a REST
+    snapshot whose last price can be the previous close during market hours.
 
     Args:
         symbol: EGX ticker code (e.g. "COMI"). Always uppercase.
@@ -1066,7 +1070,8 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
         Dict with the live update, or null if no update was received within the
         timeout. Main fields:
         - symbol: Ticker code
-        - last: Last traded price in EGP
+        - last: Last traded price in EGP (the current price)
+        - previous_close: Previous session's closing price in EGP
         - change: Price change from the previous close in EGP
         - change_pct: Price change from the previous close in percent
         - volume: Shares traded today
@@ -1074,10 +1079,12 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
         - trades_count: Number of trades today
         - bid: Best bid price in EGP
         - ask: Best ask price in EGP
-        - open: Today's opening price in EGP
+        - min_price: Lowest allowed order price today in EGP
+        - max_price: Highest allowed order price today in EGP
+        - open: On this feed it equals the previous close, not the first
+          trade of the day
         - high: Today's high in EGP
         - low: Today's low in EGP
-        - close: Previous close in EGP
         - last_updated: Time of the update
         Fields the feed did not send in this update are null.
     """
@@ -1087,7 +1094,14 @@ def streaming_quote(symbol: str, timeout_seconds: float = 5.0) -> dict[str, Any]
 
     def _on_update(update: SymbolUpdate) -> None:
         if not result:
-            result.append({slot: getattr(update, slot) for slot in update.__slots__})
+            # session_close (m_ClosePrice) is left out: easy to mistake for the previous close.
+            result.append(
+                {
+                    slot: getattr(update, slot)
+                    for slot in update.__slots__
+                    if slot not in _STREAMING_QUOTE_HIDDEN
+                }
+            )
             event.set()
 
     sub = client.streaming.subscribe_quote(symbol, on_update=_on_update)

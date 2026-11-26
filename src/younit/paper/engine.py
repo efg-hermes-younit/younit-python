@@ -7,10 +7,10 @@ While it runs:
   subscription per symbol with Open stock orders (new ones subscribed, ones
   without open orders unsubscribed);
 - on each streamed price it fills resting limit orders the price crosses
-  (:meth:`~younit.paper.broker.PaperBroker.on_price`; no REST quote);
+  (:meth:`~younit.paper.broker.PaperBroker.on_price`; no price lookup);
 - every 30 s it runs the broker's sync (DAY/GTD expiry after the close, due
-  fund orders); it checks resting orders against the REST quote only while
-  the price stream is down, as a fallback until it reconnects;
+  fund orders); it checks resting orders against ``Client.live_price`` only
+  while its price stream is down, as a fallback until it reconnects;
 - outside market hours it holds no subscriptions and only syncs.
 
 Only one engine runs per account: it holds ``paper/<trading_id>/.engine.lock``
@@ -288,10 +288,10 @@ class PaperEngine:
         return True
 
     def _sync(self) -> None:
-        # Streamed prices fill resting orders; the REST quote is only a fallback while down.
+        # Streamed prices fill resting orders; the live-price check is only a fallback while down.
         stream_up = not self._stream_down and self._stream.is_connected()
         try:
-            self._print(self._broker.sync(rest_quotes=not stream_up))
+            self._print(self._broker.sync(check_resting=not stream_up))
         except Exception as exc:
             _log.warning("paper_engine_sync_failed", error=type(exc).__name__)
 
