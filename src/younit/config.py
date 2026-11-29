@@ -83,10 +83,7 @@ class Settings(BaseSettings):
     )
     company_code: str = Field(
         default="003",
-        description=(
-            "Sets the x-company-code header on all requests. "
-            "Set EFG_COMPANY_CODE."
-        ),
+        description=("Sets the x-company-code header on all requests. Set EFG_COMPANY_CODE."),
     )
     accept_language: str = Field(
         default="en",

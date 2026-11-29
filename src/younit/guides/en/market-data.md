@@ -84,7 +84,7 @@ There is no intraday candle history from the API yet (it is planned). Today's ca
 
 ```python
 candles = client.today_candles("HRHO", minutes=15)  # today's 15-minute candles
-first = client.today_open("HRHO")                   # today's real open (first trade)
+first = client.today_open("HRHO")  # today's real open (first trade)
 ```
 
 `today_candles` subscribes to the trade tape, collects the day's trades so far, then unsubscribes. Candles are OHLCV (open = first trade, close = last trade, volume = sum) with the candle start in Cairo time. `minutes` can be 1, 5, 15, 30, 60 (any divisor of 60) or a multiple of 60 up to 270. Before the open or on a holiday it returns an empty list.
