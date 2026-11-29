@@ -9,6 +9,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] - 2026-11-29
+
 ### Added
 - Paper trading (`EFG_PAPER_TRADING=true` or `Client(paper_trading=True)`): real market data, with orders and account data simulated locally in a paper account; no real order is ever sent. The same `Client` methods return the same models as live. Starting cash: `EFG_PAPER_CASH` (default 500,000 EGP). Stock fees: 2 EGP flat under 2,000 EGP, otherwise 15 bps (10 bps commission + 5 bps stamp duty). Market orders fill at the last price; reachable limit orders fill at once, others rest until a later call sees the price cross; DAY orders expire at the close; GTD orders at the close on their date. Fund orders reserve cash and fill according to the fund's rules (see `younit.fund_rules`): Money Market at once before the cut-off at the previous day's price, other funds on the next order day at the end-of-day price; USD funds are refused. `client.streaming.subscribe_orders` callbacks receive paper `OrderUpdate`s. State lives in `paper/<trading_id>/` under the SDK state folder. `client.paper_reset(cash=...)` backs up and starts a fresh account. See `guides/en/paper-trading.md`.
 - `EFG_SIMULATION` and `EFG_PAPER_TRADING` cannot both be true (also not via `Client(paper_trading=True)` with simulation on): the SDK refuses to start, and the MCP server reports the error on every tool call. The paper trading guide explains the difference between the two modes.
@@ -163,6 +167,7 @@ Initial public release.
   at `diagnostics/efghermesone-identity-pinned-cert.pem` as a rollback
   safety net.
 
-[Unreleased]: https://github.com/efg-hermes-younit/younit-python/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/efg-hermes-younit/younit-python/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/efg-hermes-younit/younit-python/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/efg-hermes-younit/younit-python/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/efg-hermes-younit/younit-python/releases/tag/v0.1.0

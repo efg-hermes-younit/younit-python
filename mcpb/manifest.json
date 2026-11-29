@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "younit",
   "display_name": "Younit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server for the Younit trading API (EGX market data, portfolio and orders).",
   "author": {
     "name": "EFG Hermes",
