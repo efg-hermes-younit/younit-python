@@ -44,6 +44,7 @@ class SymbolCache:
         self._market_ids: tuple[int, ...] = ids
         self._symbol_to_id: dict[int, dict[str, int]] = {}
         self._id_to_symbol: dict[int, dict[int, str]] = {}
+        self._names: dict[int, dict[str, str]] = {}
         self._failed: dict[int, str] = {}
 
     @property
@@ -84,12 +85,15 @@ class SymbolCache:
 
         Args:
             stocks: List of stock objects from ``GET /api/stocks/market/{marketId}``.
-                Each object needs ``stockId``/``id`` and ``symbol`` or ``reuterCode``.
+                Each object needs ``stockId``/``id`` and ``symbol`` or ``reuterCode``;
+                the company name (``stockName``, or ``name`` as production sends
+                it, else ``shortName``) is kept for :meth:`name_for`.
             market_id: Market these stocks belong to. Defaults to the primary market.
         """
         mid = self.primary_market_id if market_id is None else market_id
         new_map: dict[str, int] = {}
         new_reverse: dict[int, str] = {}
+        new_names: dict[str, str] = {}
 
         for stock in stocks:
             stock_id = stock.get("stockId") or stock.get("id")
@@ -103,9 +107,15 @@ class SymbolCache:
                 key = str(symbol).strip().upper()
                 new_map[key] = int(stock_id)
                 new_reverse[int(stock_id)] = key
+                # Production rows carry the company name in "name" (no "stockName").
+                raw_name = stock.get("stockName") or stock.get("name") or stock.get("shortName")
+                name = str(raw_name or "").strip()
+                if name:
+                    new_names[key] = name
 
         self._symbol_to_id[mid] = new_map
         self._id_to_symbol[mid] = new_reverse
+        self._names[mid] = new_names
         self._failed.pop(mid, None)
         _log.info("symbol_cache_loaded", market_id=mid, symbol_count=len(new_map))
 
@@ -167,6 +177,25 @@ class SymbolCache:
             symbol = self._id_to_symbol.get(mid, {}).get(stock_id)
             if symbol is not None:
                 return symbol
+        return None
+
+    def name_for(self, symbol: str, market_id: int | None = None) -> str | None:
+        """Company name of a ticker from the loaded stock lists.
+
+        Never loads anything: returns None if the market is not loaded yet or
+        the stock list has no name for the ticker.
+
+        Args:
+            symbol: Ticker string (case-insensitive).
+            market_id: Only look in this market. If None, the first cached
+                market (primary first) that has a name for the ticker.
+        """
+        key = symbol.strip().upper()
+        searched = self._market_ids if market_id is None else (market_id,)
+        for mid in searched:
+            name = self._names.get(mid, {}).get(key)
+            if name:
+                return name
         return None
 
     def search(self, query: str) -> list[tuple[int, str, int]]:

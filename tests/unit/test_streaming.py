@@ -650,6 +650,32 @@ class TestUpdateModels:
             ("COMI", 9999, "CIB", 81.0),
         ]
 
+    def test_subscribe_quote_fills_the_name_from_the_symbol_cache(
+        self, settings, token_getter, symbol_resolver
+    ):
+        client = StreamingClient(
+            settings=settings,
+            token_getter=token_getter,
+            symbol_resolver=symbol_resolver,
+            name_lookup=lambda sym: "Commercial International Bank" if sym == "COMI" else None,
+        )
+        captured: dict[str, Any] = {}
+
+        def fake_subscribe_raw(**kwargs: Any) -> Subscription:
+            captured.update(kwargs)
+            return Subscription(
+                stream_type="SymbolStatistics", item=kwargs["item"], on_update=print
+            )
+
+        client.subscribe_raw = fake_subscribe_raw
+        received: list[SymbolUpdate] = []
+        client.subscribe_quote("comi", on_update=received.append)
+
+        captured["on_update"]({"m_StockName": "", "m_LastTradePrice": "80"})
+        captured["on_update"]({"m_StockName": "CIB", "m_LastTradePrice": "81"})
+        captured["on_update"]({"m_LastTradePrice": "82"})
+        assert [u.name for u in received] == ["Commercial International Bank", "CIB", "CIB"]
+
     def test_index_update_parses_typo_field(self):
         """The API has a typo: m_PrecentChange (not m_PercentChange)."""
         u = IndexUpdate({"m_PrecentChange": "1.23"})

@@ -32,6 +32,7 @@ from younit.exceptions import (
 from younit.models.market_data import LivePrice, Quote, StockInfo
 from younit.models.orders import Order
 from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate
+from younit.symbols import SymbolCache
 
 FAKE_BASE_URL = conf.FAKE_BASE_URL
 
@@ -1862,6 +1863,8 @@ class TestLivePrice:
     def _client(self, raw: dict[str, str | None] | None) -> Client:
         client = Client.__new__(Client)
         client._resolve = MagicMock(return_value=(1, 649))  # type: ignore[method-assign]
+        client._symbols = SymbolCache()
+        client._symbols.load([{"stockId": 649, "symbol": "ATLC", "stockName": "Atlas Cached"}])
         client.streaming = _FakeLiveStream(raw)  # type: ignore[assignment]
         client.quote = MagicMock(  # type: ignore[method-assign]
             return_value=Quote(
@@ -1899,6 +1902,29 @@ class TestLivePrice:
         assert client.streaming.subscribed == [(649, "ATLC")]  # type: ignore[attr-defined]
         assert len(client.streaming.unsubscribed) == 1  # type: ignore[attr-defined]
         client.quote.assert_not_called()  # type: ignore[attr-defined]
+
+    def test_a_stream_update_without_a_name_gets_the_cached_name(self) -> None:
+        client = self._client({"m_LastTradePrice": "5.31", "m_StockName": ""})
+        assert client.live_price("ATLC").name == "Atlas Cached"
+
+    def test_the_rest_fallback_without_a_name_gets_the_cached_name(self) -> None:
+        client = self._client(None)
+        assert client.live_price("ATLC", timeout=0.05).name == "Atlas Cached"
+
+    def test_lazy_symbols_never_loads_the_stock_list_for_a_name(self, respx_mock) -> None:
+        client = Client(
+            trading_id=conf.FAKE_TRADING_ID,
+            api_key=conf.FAKE_API_KEY,
+            lazy_auth=True,
+            lazy_symbols=True,
+        )
+        try:
+            assert client._symbols.name_for("COMI") is None
+            assert client.streaming._name_lookup is not None
+            assert client.streaming._name_lookup("COMI") is None
+            assert not respx_mock.calls
+        finally:
+            client.close()
 
     def test_falls_back_to_the_rest_quote_with_a_warning(
         self, monkeypatch: pytest.MonkeyPatch

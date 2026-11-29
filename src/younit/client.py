@@ -314,6 +314,7 @@ class Client:
             symbol_resolver=self._resolve_stock_id,
             profile_id_getter=self._get_profile_id,
             streaming_url=environment.streaming_url,
+            name_lookup=self._symbols.name_for,
         )
         self._signer: Signer | None = _signer
         self._device = DeviceBinding(
@@ -1093,7 +1094,7 @@ class Client:
             last = update.last if update.last is not None else update.previous_close
             result[key] = LivePrice(
                 symbol=ticker,
-                name=update.name,
+                name=update.name or self._symbols.name_for(ticker, resolved_market),
                 stock_id=stock_id,
                 market_id=resolved_market,
                 last=last or 0.0,
@@ -1123,7 +1124,7 @@ class Client:
                 continue
             result[key] = LivePrice(
                 symbol=ticker,
-                name=quote.name,
+                name=quote.name or self._symbols.name_for(ticker, resolved_market),
                 stock_id=quote.stock_id if quote.stock_id is not None else stock_id,
                 market_id=quote.market_id if quote.market_id is not None else resolved_market,
                 last=quote.last,

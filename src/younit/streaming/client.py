@@ -79,6 +79,9 @@ class StreamingClient:
         settings: The SDK :class:`~younit.config.Settings` instance.
         token_getter: Callable that returns the current valid client token.
         symbol_resolver: Callable that maps a ticker string to a stock ID.
+        name_lookup: Optional callable that maps a ticker to its company name
+            from the symbol cache (None if unknown); fills ``SymbolUpdate.name``
+            when the stream leaves it empty.
         streaming_url: Lightstreamer server URL. Defaults to production.
 
     Example::
@@ -98,12 +101,14 @@ class StreamingClient:
         symbol_resolver: Callable[[str], int],
         profile_id_getter: Callable[[], int | None] | None = None,
         streaming_url: str = PRODUCTION.streaming_url,
+        name_lookup: Callable[[str], str | None] | None = None,
     ) -> None:
         self._settings = settings
         self._token_getter = token_getter
         self._symbol_resolver = symbol_resolver
         self._profile_id_getter = profile_id_getter
         self._streaming_url = streaming_url
+        self._name_lookup = name_lookup
 
         self._ls_client: Any = None  # LightstreamerClient, imported lazily
         self._lock = threading.RLock()  # RLock: token_getter re-enters during _do_connect
@@ -234,9 +239,11 @@ class StreamingClient:
         """SymbolStatistics subscription by stock ID.
 
         Updates that leave ``symbol``, ``stock_id`` or ``name`` empty get them
-        from the subscription (the name from an earlier update on it).
+        from the subscription. The name comes from an earlier update on it, or
+        else from the symbol cache (``name_lookup``).
         """
-        names: list[str] = []
+        cached = self._name_lookup(symbol) if self._name_lookup is not None else None
+        names: list[str] = [cached] if cached else []
 
         def _callback(raw: dict[str, str | None]) -> None:
             update = SymbolUpdate(raw)

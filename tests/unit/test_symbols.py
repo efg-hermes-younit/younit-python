@@ -21,6 +21,46 @@ NILEX_STOCKS = [
 ]
 
 
+# Real GET /api/stocks/market/1 rows from production (2026-11-29): no "symbol",
+# no "stockId", no "stockName"; the company name is in "name".
+PRODUCTION_STOCKS = [
+    {
+        "reuterCode": "COMI.CA",
+        "isAuctionStock": False,
+        "shortName": "Commercial Bank",
+        "name": "Commercial International Bank (C.I.B.)",
+        "currencyShortName": "EGP",
+        "dailyLimit": None,
+        "securityClassId": None,
+        "subMarketId": None,
+        "subMarketName": None,
+        "marginPercentage": None,
+        "id": 536,
+        "orderLimit": 0,
+        "currencyCode": 1,
+        "currencyRate": 1,
+        "marketId": 1,
+    },
+    {
+        "reuterCode": "HRHO.CA",
+        "isAuctionStock": False,
+        "shortName": "EFG HOLDING",
+        "name": "EFG HOLDING",
+        "currencyShortName": "EGP",
+        "dailyLimit": None,
+        "securityClassId": None,
+        "subMarketId": None,
+        "subMarketName": None,
+        "marginPercentage": None,
+        "id": 649,
+        "orderLimit": 0,
+        "currencyCode": 1,
+        "currencyRate": 1,
+        "marketId": 1,
+    },
+]
+
+
 def _two_market_cache() -> SymbolCache:
     cache = SymbolCache((1, 18))
     cache.load(SAMPLE_STOCKS, market_id=1)
@@ -43,6 +83,29 @@ class TestSymbolCache:
         cache.load(SAMPLE_STOCKS)
         assert cache.resolve("COMI") == (1, 1001)
         assert cache.resolve("HRHO") == (1, 1002)
+
+    def test_name_for_returns_the_stock_list_name(self) -> None:
+        cache = _two_market_cache()
+        assert cache.name_for("hrho") == "EFG Hermes Holding"
+        assert cache.name_for("HRHO", 1) == "EFG Hermes Holding"
+        assert cache.name_for("HRHO", 18) is None
+        assert cache.name_for("HBCO") is None  # NILEX rows carry no stockName
+        assert cache.name_for("FAKE") is None
+
+    def test_name_for_is_none_before_the_cache_is_loaded(self) -> None:
+        assert SymbolCache().name_for("COMI") is None
+
+    def test_name_for_reads_the_name_field_of_production_rows(self) -> None:
+        cache = SymbolCache()
+        cache.load(PRODUCTION_STOCKS, market_id=1)
+        assert cache.resolve("HRHO") == (1, 649)
+        assert cache.name_for("HRHO", 1) == "EFG HOLDING"
+        assert cache.name_for("COMI") == "Commercial International Bank (C.I.B.)"
+
+    def test_name_for_falls_back_to_short_name(self) -> None:
+        cache = SymbolCache()
+        cache.load([{"id": 1, "reuterCode": "ABCD.CA", "shortName": "Abcd Co", "name": ""}])
+        assert cache.name_for("ABCD") == "Abcd Co"
 
     def test_resolve_case_insensitive(self) -> None:
         cache = SymbolCache()

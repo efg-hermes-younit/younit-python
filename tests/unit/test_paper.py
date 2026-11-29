@@ -133,6 +133,7 @@ def make_broker(
     cash: float = 100_000.0,
     session: MarketSession | None = None,
     fund_rules: FundRules | None = None,
+    name_for: Callable[[str, int], str | None] | None = None,
 ) -> PaperBroker:
     return PaperBroker(
         store=PaperStore("acct", root=root),
@@ -144,6 +145,7 @@ def make_broker(
         fund_rules=fund_rules,
         clock=clock,
         monotonic=Ticker(),
+        name_for=name_for,
     )
 
 
@@ -195,6 +197,40 @@ class TestFees:
     def test_large_buy_pays_15_bps(self, broker: PaperBroker) -> None:
         broker.place_order("COMI", 100, OperationType.BUY)  # 10,000 EGP
         assert _cash(broker) == 100_000 - 10_000 - 15
+
+
+# ---------------------------------------------------------------------------
+# Company names from the symbol cache
+# ---------------------------------------------------------------------------
+
+
+def _cached_name(symbol: str, market_id: int) -> str | None:
+    return {"HRHO": "EFG Hermes Holding"}.get(symbol) if market_id == 1 else None
+
+
+class TestNames:
+    def test_an_order_priced_without_a_name_stores_the_cached_name(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        market.prices["HRHO"] = market.prices["HRHO"].model_copy(update={"name": None})
+        broker = make_broker(tmp_path, clock, market, name_for=_cached_name)
+        order = broker.place_order("HRHO", 1, OperationType.BUY)
+        state = json.loads((tmp_path / "acct" / "state.json").read_text("utf-8"))
+        assert state["orders"][str(order.order_id)]["name"] == "EFG Hermes Holding"
+        assert [(p.symbol, p.name) for p in broker.positions()] == [("HRHO", "EFG Hermes Holding")]
+
+    def test_a_saved_position_without_a_name_is_backfilled_on_read(
+        self, tmp_path: Path, clock: Clock, market: Market
+    ) -> None:
+        market.prices["HRHO"] = market.prices["HRHO"].model_copy(update={"name": None})
+        make_broker(tmp_path, clock, market).place_order("HRHO", 1, OperationType.BUY)
+        state_file = tmp_path / "acct" / "state.json"
+        assert json.loads(state_file.read_text("utf-8"))["positions"]["102"]["name"] is None
+
+        broker = make_broker(tmp_path, clock, market, name_for=_cached_name)
+        assert [p.name for p in broker.positions()] == ["EFG Hermes Holding"]
+        saved = json.loads(state_file.read_text("utf-8"))["positions"]["102"]
+        assert saved["name"] == "EFG Hermes Holding"
 
 
 # ---------------------------------------------------------------------------

@@ -160,6 +160,9 @@ class PaperBroker:
         fund_rules: Fund rules and fees.
         clock: Returns the current time (Africa/Cairo).
         monotonic: Monotonic clock for the 2 second price cache.
+        name_for: ``(symbol, market_id) -> name or None``: company names from
+            the symbol cache, without a network call. Fills names the live
+            price leaves empty, and backfills held positions without one.
     """
 
     def __init__(
@@ -176,9 +179,11 @@ class PaperBroker:
         fund_rules: FundRules | None = None,
         clock: Callable[[], datetime] = cairo_now,
         monotonic: Callable[[], float] = time.monotonic,
+        name_for: Callable[[str, int], str | None] | None = None,
     ) -> None:
         self._store = store
         self._resolve = resolve
+        self._name_for_fn = name_for
         self._live_prices_fn = live_prices
         self._list_funds = list_funds
         self._session = session
@@ -221,6 +226,7 @@ class PaperBroker:
             list_funds=lambda: client.list_funds(FUND_MARKET_ID),
             session=MarketSession(lambda timeout: client.market_status(timeout=timeout)),
             default_market_id=settings.default_market_id,
+            name_for=client._symbols.name_for,
         )
 
     @property
@@ -761,10 +767,31 @@ class PaperBroker:
         self, now: datetime, events: list[dict[str, str | None]], *, check_resting: bool = True
     ) -> None:
         self._drop_old_orders(now)
+        self._backfill_names()
         self._expire_orders(now, events)
         if check_resting:
             self._fill_resting(now, events)
         self._execute_funds(now, events)
+
+    def _name_for(self, symbol: str, market_id: int) -> str | None:
+        """Company name from the symbol cache (no network call), or None."""
+        if self._name_for_fn is None:
+            return None
+        try:
+            return self._name_for_fn(symbol, market_id)
+        except Exception as exc:
+            _log.debug("paper_name_lookup_failed", symbol=symbol, error=type(exc).__name__)
+            return None
+
+    def _backfill_names(self) -> None:
+        """Give held stock positions saved without a name the cached company name."""
+        for pos in self._state["positions"].values():
+            if pos.get("name"):
+                continue
+            name = self._name_for(str(pos["symbol"]), int(pos["market_id"]))
+            if name:
+                pos["name"] = name
+                self._dirty = True
 
     def _drop_old_orders(self, now: datetime) -> None:
         """Finished orders from earlier days live only in history.jsonl."""
@@ -880,7 +907,7 @@ class PaperBroker:
             stock_id=stock_id,
             fund_id=None,
             symbol=ticker,
-            name=quote.name,
+            name=quote.name or self._name_for(ticker, market_id),
             expire="gtd" if is_gtd else "day",
             expire_date=expire_date if is_gtd else None,
             status=OPEN,
@@ -914,7 +941,8 @@ class PaperBroker:
                     "stock_id": order["stock_id"],
                     "market_id": order["market_id"],
                     "symbol": order["symbol"],
-                    "name": order.get("name"),
+                    "name": order.get("name")
+                    or self._name_for(order["symbol"], order["market_id"]),
                     "quantity": 0,
                     "average_cost": 0.0,
                     "realized_pnl": 0.0,
