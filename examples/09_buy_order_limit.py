@@ -7,7 +7,7 @@ validates the limit price against the stock's allowed min/max range
 before submitting (see place_order() — raises InvalidOrder if outside range).
 
 This example demonstrates:
-- Checking the current quote to choose a sensible limit price
+- Checking the live price (client.live_price) to choose a sensible limit price
 - Placing a limit buy order
 - Resolving the real order_id immediately (confirm=True is now the default)
 - Handling order errors, including InvalidOrder for out-of-range prices
@@ -23,13 +23,14 @@ SYMBOL = "EAST"
 QUANTITY = 1  # shares
 
 with Client() as client:
-    quote = client.quote(SYMBOL)
-    limit_price = round(quote.last * 0.95, 1)  # 1% below market
+    price = client.live_price(SYMBOL)
+    print(f"Live price: {price.last:.2f} EGP (source: {price.source})")
+    limit_price = round(price.last * 0.95, 1)  # 1% below market
 
     print(f"Placing LIMIT BUY: {QUANTITY} x {SYMBOL} @ {limit_price:.2f} EGP")
     print(
-        f"  (Market price: {quote.last:.2f}, "
-        f"allowed range: {quote.min_price:.2f}-{quote.max_price:.2f})"
+        f"  (Market price: {price.last:.2f}, "
+        f"allowed range: {price.min_price:.2f}-{price.max_price:.2f})"
     )
 
     try:

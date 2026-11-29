@@ -5,6 +5,9 @@ from younit.models.account import Profile as Profile
 from younit.models.funds import Fund as Fund
 from younit.models.funds import FundPerformance as FundPerformance
 from younit.models.market_data import (
+    LivePrice as LivePrice,
+)
+from younit.models.market_data import (
     MarketMover as MarketMover,
 )
 from younit.models.market_data import (
@@ -25,6 +28,7 @@ __all__ = [
     "BuyingPower",
     "Fund",
     "FundPerformance",
+    "LivePrice",
     "MarketMover",
     "Order",
     "OrderRequest",

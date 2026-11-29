@@ -37,11 +37,6 @@ from younit.exceptions import (
     Unauthorized,
 )
 
-SIMULATION_DISABLED_MESSAGE = (
-    "EFG_SIMULATION is temporarily disabled in this version while simulation mode "
-    "is being verified. Remove EFG_SIMULATION to continue."
-)
-
 
 class TestExceptionHierarchy:
     """Verify the exception hierarchy is correct."""
@@ -143,7 +138,7 @@ class TestSettings:
         assert s.default_market_id == 1
 
     def test_base_url_is_a_constant_not_a_settings_field(self) -> None:
-        """base_url must not be configurable via Settings/env â€” it's a fixed module constant."""
+        """base_url must not be configurable via Settings/env: it's a fixed module constant."""
         assert "base_url" not in Settings.model_fields
         assert config._BASE_URL == "https://tradingapis.efghermesone.com"
 
@@ -151,7 +146,7 @@ class TestSettings:
         assert config._TOKEN_URL == ("https://tradingapis.efghermesone.com/api/public-keys/token")
 
     def test_streaming_url_is_a_constant_not_a_settings_field(self) -> None:
-        """Streaming URL must not be configurable via Settings/env â€” no sim/prod split."""
+        """Streaming URL must not be configurable via Settings/env: no sim/prod split."""
         assert "streaming_url" not in Settings.model_fields
         assert "streaming_url_prod" not in Settings.model_fields
         assert "streaming_url_sim" not in Settings.model_fields
@@ -162,21 +157,24 @@ class TestSettings:
         assert s.simulation is False
         assert s.server_select_header == "real"
 
-    @pytest.mark.parametrize("value", ["true", "True", "1", "yes", "on"])
-    def test_true_simulation_env_raises_config_error(
-        self, monkeypatch: pytest.MonkeyPatch, value: str
+    def test_simulation_true_selects_simulation_server(self) -> None:
+        s = Settings(trading_id="test-id", api_key="test-key", simulation=True)
+        assert s.server_select_header == "simulation"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            *((v, True) for v in ("true", "True", "1", "yes", "on")),
+            *((v, False) for v in ("false", "0", "no", "off")),
+        ],
+    )
+    def test_simulation_env_parsing(
+        self, monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
     ) -> None:
         monkeypatch.setenv("TRADING_ID", "env-id")
         monkeypatch.setenv("API_KEY", "env-key")
         monkeypatch.setenv("EFG_SIMULATION", value)
-        with pytest.raises(ConfigError) as exc_info:
-            Settings()
-        assert exc_info.value.message == SIMULATION_DISABLED_MESSAGE
-
-    def test_true_simulation_kwarg_raises_config_error(self) -> None:
-        with pytest.raises(ConfigError) as exc_info:
-            Settings(trading_id="test-id", api_key="test-key", simulation=True)
-        assert exc_info.value.message == SIMULATION_DISABLED_MESSAGE
+        assert Settings().simulation is expected
 
     def test_false_simulation_env_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TRADING_ID", "env-id")
@@ -184,19 +182,18 @@ class TestSettings:
         monkeypatch.setenv("EFG_SIMULATION", "false")
         assert Settings().simulation is False
 
-    def test_client_fails_at_startup_when_simulation_env_is_true(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("TRADING_ID", "env-id")
-        monkeypatch.setenv("API_KEY", "env-key")
-        monkeypatch.setenv("EFG_SIMULATION", "true")
-        with pytest.raises(ConfigError, match="EFG_SIMULATION is temporarily disabled"):
-            Client(lazy_auth=True, lazy_symbols=True)
-
-    def test_client_fails_at_startup_when_simulation_arg_is_true(self) -> None:
-        with pytest.raises(ConfigError) as exc_info:
-            Client(trading_id="test-id", api_key="test-key", simulation=True, lazy_auth=True)
-        assert exc_info.value.message == SIMULATION_DISABLED_MESSAGE
+    def test_client_builds_with_simulation_true(self) -> None:
+        client = Client(
+            trading_id="test-id",
+            api_key="test-key",
+            simulation=True,
+            lazy_auth=True,
+            lazy_symbols=True,
+        )
+        try:
+            assert client._settings.simulation is True
+        finally:
+            client.close()
 
     def test_real_mode(self) -> None:
         s = Settings(
@@ -206,14 +203,64 @@ class TestSettings:
         )
         assert s.server_select_header == "real"
 
-    def test_env_examples_do_not_mention_simulation(self) -> None:
-        root = pathlib.Path(__file__).resolve().parents[2]
-        env_example = root / ".env.example"
-        assert env_example.read_text(encoding="utf-8").splitlines()[0] == (
-            "TRADING_ID=your-trading-id"
+    def test_simulation_and_paper_trading_together_via_env_are_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TRADING_ID", "env-id")
+        monkeypatch.setenv("API_KEY", "env-key")
+        monkeypatch.setenv("EFG_SIMULATION", "true")
+        monkeypatch.setenv("EFG_PAPER_TRADING", "true")
+        with pytest.raises(ValidationError) as caught:
+            Settings()
+        assert config.SIMULATION_AND_PAPER_MESSAGE in str(caught.value)
+        assert config.SIMULATION_AND_PAPER_MESSAGE == (
+            "EFG_SIMULATION and EFG_PAPER_TRADING cannot both be true. Use paper trading to "
+            "practise strategies, or simulation to test the order path, not both."
         )
-        for path in (env_example, root / "examples" / "mcp" / "ai_client" / ".env.example"):
-            assert "EFG_SIMULATION" not in path.read_text(encoding="utf-8"), path
+
+    @pytest.mark.parametrize("simulation_from", ["env", "argument"])
+    def test_client_paper_trading_with_simulation_on_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, simulation_from: str
+    ) -> None:
+        kwargs: dict[str, object] = {}
+        if simulation_from == "env":
+            monkeypatch.setenv("EFG_SIMULATION", "true")
+        else:
+            kwargs["simulation"] = True
+        with pytest.raises(ConfigError) as caught:
+            Client(
+                trading_id="test-id",
+                api_key="test-key",
+                paper_trading=True,
+                lazy_auth=True,
+                lazy_symbols=True,
+                **kwargs,  # type: ignore[arg-type]
+            )
+        assert str(caught.value) == (
+            f"Invalid configuration: {config.SIMULATION_AND_PAPER_MESSAGE}"
+        )
+
+    @pytest.mark.parametrize(
+        ("simulation", "paper_trading"), [(True, False), (False, True), (False, False)]
+    )
+    def test_each_test_mode_alone_is_accepted(self, simulation: bool, paper_trading: bool) -> None:
+        s = Settings(
+            trading_id="test-id",
+            api_key="test-key",
+            simulation=simulation,
+            paper_trading=paper_trading,
+        )
+        assert (s.simulation, s.paper_trading) == (simulation, paper_trading)
+
+    def test_env_examples_document_both_test_modes_off(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[2]
+        ai_client_example = root / "examples" / "mcp" / "ai_client" / ".env.example"
+        for path in (root / ".env.example", ai_client_example):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            assert "EFG_SIMULATION=false" in lines, path
+            assert "EFG_PAPER_TRADING=false" in lines, path
+            assert "EFG_SIMULATION=true" not in lines, path
+            assert "EFG_PAPER_TRADING=true" not in lines, path
 
     def test_mcp_tool_descriptions_do_not_mention_paper_trading(self) -> None:
         import asyncio
@@ -245,10 +292,11 @@ class TestSettings:
     def test_env_var_loading(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TRADING_ID", "env-id")
         monkeypatch.setenv("API_KEY", "env-key")
+        monkeypatch.setenv("EFG_SIMULATION", "true")
         s = Settings()
         assert s.trading_id == "env-id"
         assert s.api_key.get_secret_value() == "env-key"
-        assert s.simulation is False
+        assert s.simulation is True
 
     def test_constructor_overrides_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TRADING_ID", "env-id")

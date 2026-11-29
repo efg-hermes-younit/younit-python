@@ -4,6 +4,9 @@ from younit._version import __version__ as __version__
 from younit.client import Client as Client
 from younit.enums import ChartPeriod as ChartPeriod
 from younit.exceptions import (
+    AmbiguousSymbol as AmbiguousSymbol,
+)
+from younit.exceptions import (
     APIError as APIError,
 )
 from younit.exceptions import (
@@ -63,6 +66,9 @@ from younit.exceptions import (
 from younit.exceptions import (
     Unauthorized as Unauthorized,
 )
+from younit.models.market_data import (
+    LivePrice as LivePrice,
+)
 from younit.models.streaming import (
     IndexUpdate as IndexUpdate,
 )
@@ -110,6 +116,8 @@ __all__ = [  # noqa: RUF022 — grouped by category, not alphabetically
     "StreamingError",
     "ConnectionFailed",
     "SubscriptionFailed",
+    # Market data models
+    "LivePrice",
     # Streaming models
     "Subscription",
     "SymbolUpdate",

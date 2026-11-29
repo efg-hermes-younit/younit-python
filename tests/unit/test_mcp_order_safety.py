@@ -19,9 +19,26 @@ import conftest as conf
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
+from younit.exceptions import RateLimited, ServerError
 from younit.mcp_server import server as mcp_server
-from younit.mcp_server.safety import CAIRO_TZ, DailyOrderCounter, SafetySettings
+from younit.mcp_server.safety import (
+    CAIRO_TZ,
+    DailyOrderCounter,
+    FundPriceCache,
+    SafetySettings,
+)
+from younit.models.funds import Fund
 from younit.models.orders import Order
+
+
+@pytest.fixture(autouse=True)
+def _fast_order_stream(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Short stream waits so order tools never wait seconds in these tests."""
+    stream = mcp_server._OrderStream(up_timeout=0.05, status_timeout=0.05, idle_timeout=60)
+    monkeypatch.setattr(mcp_server, "_order_stream", stream)
+    yield
+    stream.stop()
+
 
 WRITE_TOOLS = {
     "buy",
@@ -40,6 +57,15 @@ class StubClient:
     def __init__(self, current_order: Order | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.current_order = current_order or Order(quantity=10, price=5.0)
+        # Fund 7's latest price (NAV) in the fund list.
+        self.funds: list[Fund] | Exception = [Fund(securityID=7, price=50.0)]
+        self.list_funds_calls: list[int | None] = []
+
+    def list_funds(self, market_id: int | None = None) -> list[Fund]:
+        self.list_funds_calls.append(market_id)
+        if isinstance(self.funds, Exception):
+            raise self.funds
+        return self.funds
 
     def buy(self, **kwargs: Any) -> Order:
         self.calls.append(("buy", kwargs))
@@ -91,6 +117,7 @@ def stub(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubClient]:
     monkeypatch.setattr(mcp_server, "_client", client)
     monkeypatch.setattr(mcp_server, "_safety", SafetySettings())
     monkeypatch.setattr(mcp_server, "_order_counter", DailyOrderCounter())
+    monkeypatch.setattr(mcp_server, "_fund_prices", FundPriceCache())
     mcp_server.configure_write_tools(mcp_server._safety)
     yield client
     mcp_server._remove_write_tools()
@@ -186,6 +213,184 @@ class TestPerOrderValueCap:
         monkeypatch.setattr(mcp_server, "_safety", SafetySettings())
         _call("buy", {"symbol": "COMI", "qty": 100000})
         assert [name for name, _ in stub.calls] == ["buy"]
+
+
+class TestFundOrderValueUsesLatestFundPrice:
+    """The cap values fund orders at qty x the fund-list price (NAV 50), never the AI's price."""
+
+    @pytest.mark.parametrize("tool", ["buy_fund", "sell_fund"])
+    def test_low_ai_price_cannot_slip_under_the_cap(self, stub: StubClient, tool: str) -> None:
+        # 100 units x 0.01 would be 1 EGP; at NAV 50 (forward fund, +5%) it is 5,250 EGP.
+        with pytest.raises(ToolError, match=r"Order value 5,250\.00 EGP exceeds"):
+            _call(tool, {"fund_id": 7, "qty": 100, "price": 0.01})
+        assert stub.calls == []
+
+    def test_usd_fund_is_refused_while_the_cap_is_on(self, stub: StubClient) -> None:
+        stub.funds = [
+            Fund(securityID=7, price=10.0, fundType="Fixed income", currencyShortName="USD")
+        ]
+        with pytest.raises(ToolError) as caught:
+            _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 10.0})
+        assert (
+            "This fund is priced in USD; the order value cap is in EGP, so USD fund orders "
+            "are refused while EFG_MCP_MAX_ORDER_VALUE_EGP is set."
+        ) in str(caught.value)
+        assert stub.calls == []
+        assert mcp_server._order_counter.count == 0
+
+    def test_usd_fund_is_allowed_with_the_cap_off(
+        self, stub: StubClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EFG_MCP_MAX_ORDER_VALUE_EGP", "0")
+        monkeypatch.setattr(mcp_server, "_safety", SafetySettings())
+        stub.funds = [
+            Fund(securityID=7, price=10.0, fundType="Fixed income", currencyShortName="USD")
+        ]
+        _call("sell_fund", {"fund_id": 7, "qty": 1, "price": 10.0})
+        assert [name for name, _ in stub.calls] == ["sell_fund"]
+
+    def test_egp_fund_with_explicit_currency_is_unchanged(self, stub: StubClient) -> None:
+        stub.funds = [
+            Fund(securityID=7, price=50.0, fundType="Money Market", currencyShortName="EGP")
+        ]
+        _call("buy_fund", {"fund_id": 7, "qty": 20, "price": 50})
+        assert [name for name, _ in stub.calls] == ["buy_fund"]
+
+    @pytest.mark.parametrize(
+        ("fund_type", "qty", "allowed"),
+        [
+            # Money Market is backward: valued at the fund-list price, no buffer.
+            ("Money Market", 20, True),  # 20 x 50 = 1,000 EGP, at the cap
+            ("Money Market", 21, False),  # 1,050 EGP
+            # Every other type is forward: fund-list price x 1.05.
+            ("Equity", 19, True),  # 19 x 52.5 = 997.50 EGP
+            ("Equity", 20, False),  # 20 x 52.5 = 1,050 EGP
+            ("Commodities", 20, False),
+            ("Fixed income", 20, False),
+        ],
+    )
+    def test_cap_adds_the_buffer_only_for_forward_funds(
+        self, stub: StubClient, fund_type: str, qty: int, allowed: bool
+    ) -> None:
+        stub.funds = [Fund(securityID=7, price=50.0, fundType=fund_type)]
+        assert mcp_server.FORWARD_FUND_PRICE_BUFFER == 1.05
+        if allowed:
+            _call("buy_fund", {"fund_id": 7, "qty": qty, "price": 50})
+            assert [name for name, _ in stub.calls] == ["buy_fund"]
+        else:
+            with pytest.raises(ToolError, match="safety cap"):
+                _call("buy_fund", {"fund_id": 7, "qty": qty, "price": 50})
+            assert stub.calls == []
+
+    @pytest.mark.parametrize("tool", ["buy_fund", "sell_fund"])
+    def test_high_ai_price_does_not_block_an_order_under_the_cap(
+        self, stub: StubClient, tool: str
+    ) -> None:
+        # 10 units x 500 would be 5,000 EGP; at the real NAV of 50 it is 500 EGP.
+        _call(tool, {"fund_id": 7, "qty": 10, "price": 500})
+        # The order itself still sends the price the AI gave.
+        assert stub.calls == [(tool, {"fund_id": 7, "qty": 10, "price": 500, **_extra(tool)})]
+
+    @pytest.mark.parametrize(
+        "funds",
+        [
+            ServerError("HTTP 503", status_code=503),
+            RuntimeError("network down"),
+            [Fund(securityID=8, price=50.0)],
+            [Fund(securityID=7, price=None)],
+            [Fund(securityID=7, price=0.0)],
+        ],
+        ids=["api-error", "other-error", "fund-not-listed", "no-price", "zero-price"],
+    )
+    def test_refuses_when_the_latest_price_is_unavailable(
+        self, stub: StubClient, funds: list[Fund] | Exception
+    ) -> None:
+        stub.funds = funds
+        with pytest.raises(ToolError) as caught:
+            _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 1.0})
+        assert (
+            "Could not get the fund's latest price, so the order value cannot be checked. "
+            "Try again later."
+        ) in str(caught.value)
+        assert stub.calls == []
+        assert mcp_server._order_counter.count == 0
+
+    def test_rate_limited_fund_list_reports_the_rate_limit(self, stub: StubClient) -> None:
+        stub.funds = RateLimited("HTTP 429", status_code=429)
+        with pytest.raises(ToolError, match="Rate limited by Younit"):
+            _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 1.0})
+        assert stub.calls == []
+
+    def test_fund_list_is_fetched_once_for_several_orders(self, stub: StubClient) -> None:
+        _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 50})
+        _call("sell_fund", {"fund_id": 7, "qty": 2, "price": 50})
+        _call("buy_fund", {"fund_id": 7, "qty": 3, "price": 50})
+        assert stub.list_funds_calls == [1]
+        assert [name for name, _ in stub.calls] == ["buy_fund", "sell_fund", "buy_fund"]
+
+    def test_failed_fetch_is_not_cached(self, stub: StubClient) -> None:
+        stub.funds = ServerError("HTTP 503", status_code=503)
+        with pytest.raises(ToolError, match="latest price"):
+            _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 50})
+        stub.funds = [Fund(securityID=7, price=50.0)]
+        _call("buy_fund", {"fund_id": 7, "qty": 1, "price": 50})
+        assert stub.list_funds_calls == [1, 1]
+
+    def test_fund_list_is_fetched_again_on_a_new_cairo_day(self) -> None:
+        now = [datetime(2026, 11, 18, 21, 59, tzinfo=UTC)]  # 23:59 Cairo
+        cache = FundPriceCache(clock=lambda: now[0])
+        fetches: list[int] = []
+
+        def fetch() -> list[Fund]:
+            fetches.append(1)
+            return [Fund(securityID=7, price=50.0 + len(fetches), fundType="Equity")]
+
+        first = cache.fund(7, fetch)
+        assert (first.nav, first.fund_type) == (51.0, "Equity")
+        assert cache.fund(7, fetch).nav == 51.0
+        now[0] = datetime(2026, 11, 18, 22, 1, tzinfo=UTC)  # 00:01 Cairo, next day
+        assert cache.fund(7, fetch).nav == 52.0
+        assert len(fetches) == 2
+
+    def test_disabled_cap_does_not_fetch_the_fund_list(
+        self, stub: StubClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EFG_MCP_MAX_ORDER_VALUE_EGP", "0")
+        monkeypatch.setattr(mcp_server, "_safety", SafetySettings())
+        _call("buy_fund", {"fund_id": 7, "qty": 100000, "price": 50})
+        assert stub.list_funds_calls == []
+
+
+def _extra(tool: str) -> dict[str, Any]:
+    return {"is_ipo_fund": False} if tool == "buy_fund" else {}
+
+
+class TestInputChecksWithCapDisabled:
+    @pytest.fixture(autouse=True)
+    def _no_cap(self, stub: StubClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("EFG_MCP_MAX_ORDER_VALUE_EGP", "0")
+        monkeypatch.setattr(mcp_server, "_safety", SafetySettings())
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments"),
+        [
+            ("buy", {"symbol": "COMI", "qty": 10, "limit": -1.0}),
+            ("sell", {"symbol": "COMI", "qty": 0, "limit": 10.0}),
+            ("buy", {"symbol": "COMI", "qty": 10, "limit": float("nan")}),
+            ("buy_fund", {"fund_id": 7, "qty": 10, "price": 0.0}),
+            ("sell_fund", {"fund_id": 7, "qty": -5, "price": 10.0}),
+            ("buy_fund", {"fund_id": 7, "qty": 10, "price": float("inf")}),
+            ("amend_order", {"order_id": 1, "price": -2.0}),
+            ("amend_order", {"order_id": 1, "qty": 0}),
+        ],
+    )
+    def test_invalid_quantity_or_price_is_refused(
+        self, stub: StubClient, tool: str, arguments: dict[str, Any]
+    ) -> None:
+        with pytest.raises(ToolError, match="must both be positive numbers"):
+            _call(tool, arguments)
+        assert stub.calls == []
+        assert mcp_server._order_counter.count == 0
 
 
 class TestDailyOrderCap:

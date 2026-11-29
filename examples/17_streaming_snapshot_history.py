@@ -1,15 +1,15 @@
-"""Example 13 — Stream every price tick for a single stock (not just the latest).
+"""Example 17: Stream every price tick for a single stock (not just the latest).
 
 subscribe_quote() delivers one callback per update. This example keeps
 every tick received during the streaming window, rather than only the
-most recent snapshot — useful for logging, charting, or replaying the
+most recent snapshot, useful for logging, charting, or replaying the
 full sequence of price changes.
 
-See example 12 for subscribing to multiple symbols concurrently on one
+See example 16 for subscribing to multiple symbols concurrently on one
 connection; this example focuses on a single symbol in more depth.
 
 Prerequisites:
-- pip install lightstreamer-client-lib
+- Run `uv sync` in the repo folder
 - Set TRADING_ID and API_KEY in your environment or .env
 """
 
@@ -42,7 +42,7 @@ with Client() as client:
         on_error=on_error,
     )
 
-    print(f"Subscribed. Streaming for {STREAM_SECONDS}s — press Ctrl+C to stop early.\n")
+    print(f"Subscribed. Streaming for {STREAM_SECONDS}s. Press Ctrl+C to stop early.\n")
 
     try:
         time.sleep(STREAM_SECONDS)
@@ -53,7 +53,7 @@ with Client() as client:
 
     if updates.empty():
         print(
-            f"No updates received for {SYMBOL} — market may be closed, "
+            f"No updates received for {SYMBOL}: market may be closed, "
             "or check the streaming connection."
         )
     else:

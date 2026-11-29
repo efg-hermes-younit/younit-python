@@ -22,8 +22,9 @@ SYMBOL = "ABUK"
 QUANTITY = 1  # shares
 
 with Client() as client:
-    quote = client.quote(SYMBOL)
-    print(f"Placing MARKET BUY: {QUANTITY} x {SYMBOL} (last price: {quote.last:.2f} EGP)")
+    price = client.live_price(SYMBOL)
+    print(f"Live price: {price.last:.2f} EGP (source: {price.source})")
+    print(f"Placing MARKET BUY: {QUANTITY} x {SYMBOL} (live price: {price.last:.2f} EGP)")
 
     try:
         order = client.buy_market(

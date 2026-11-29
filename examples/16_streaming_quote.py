@@ -1,9 +1,9 @@
-"""Example 12 — Subscribe to live price updates for multiple stocks.
+"""Example 16: Subscribe to live price updates for multiple stocks.
 
 This example demonstrates:
 - How to connect to the real-time streaming feed
 - How one connection supports multiple concurrent symbol subscriptions
-  (connect once, subscribe many — you don't need a separate Client per symbol)
+  (connect once, subscribe many; you don't need a separate Client per symbol)
 - How to receive live bid/ask, last price, and volume updates per symbol
 - How to cleanly unsubscribe and disconnect
 
@@ -11,7 +11,7 @@ Real-time data is delivered via Lightstreamer (not WebSocket).
 Callbacks fire on Lightstreamer's background thread.
 
 Prerequisites:
-- pip install lightstreamer-client-lib
+- Run `uv sync` in the repo folder
 - Set TRADING_ID and API_KEY in your environment or .env
 """
 

@@ -153,6 +153,53 @@ class TestCancelFundOrderRejection:
         with httpx.Client() as http:
             assert cancel_fund_order(http, BASE_URL, HEADERS, token="tok", order_id=5)
 
+    def test_sends_an_empty_json_body(self, respx_mock: respx.MockRouter):
+        # The gateway rejects this POST with an HTML page when it has no body.
+        route = respx_mock.post(f"{BASE_URL}/api/v1/orders/fund/5/cancel").mock(
+            return_value=httpx.Response(200, json={"data": True})
+        )
+        with httpx.Client() as http:
+            assert cancel_fund_order(http, BASE_URL, HEADERS, token="tok", order_id=5)
+        request = route.calls.last.request
+        assert request.content == b"{}"
+        assert request.headers["content-type"] == "application/json"
+
+
+class TestGatewayBlock:
+    HTML = (
+        "<html><head><title>Request Rejected</title></head><body>The requested URL was "
+        "rejected. Please consult with your administrator.<br><br>Your support ID is: "
+        "1234567890123456789<br></body></html>"
+    )
+
+    def test_html_200_raises_api_error_with_support_id(self, respx_mock: respx.MockRouter):
+        respx_mock.get(f"{BASE_URL}/api/v1/orders/5/info").mock(
+            return_value=httpx.Response(
+                200, text=self.HTML, headers={"content-type": "text/html; charset=utf-8"}
+            )
+        )
+        with httpx.Client() as http, pytest.raises(APIError) as exc_info:
+            get_order(http, BASE_URL, HEADERS, token="tok", order_id=5)
+        assert "1234567890123456789" in exc_info.value.message
+        assert exc_info.value.status_code == 200
+        assert "Request Rejected" in exc_info.value.response_body
+
+    def test_cancel_blocked_by_gateway_raises_instead_of_json_error(
+        self, respx_mock: respx.MockRouter
+    ):
+        respx_mock.post(f"{BASE_URL}/api/v1/orders/normal/5/cancel").mock(
+            return_value=httpx.Response(200, text=self.HTML, headers={"content-type": "text/html"})
+        )
+        with httpx.Client() as http, pytest.raises(APIError, match="gateway rejected"):
+            cancel_order(http, BASE_URL, HEADERS, token="tok", order_id=5, profile_id=1)
+
+    def test_json_200_is_not_affected(self, respx_mock: respx.MockRouter):
+        respx_mock.get(f"{BASE_URL}/api/v1/orders/5/info").mock(
+            return_value=httpx.Response(200, json={"data": None})
+        )
+        with httpx.Client() as http:
+            assert get_order(http, BASE_URL, HEADERS, token="tok", order_id=5).order_id is None
+
 
 class TestGetOrder:
     def test_null_data_returns_default_order(self, respx_mock: respx.MockRouter):

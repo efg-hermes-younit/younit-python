@@ -24,23 +24,36 @@ Or use environment variables (recommended for production)::
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
-from datetime import datetime
+import time
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import ValidationError
 
 from younit import _security_class_snapshot
+from younit import trade_tape as _trade_tape
+from younit._device import (
+    DeviceBinding,
+    RequestAuth,
+    SigningPolicy,
+    TradingAuth,
+    TradingSession,
+)
+from younit._environment import PRODUCTION, Environment
+from younit._signer import Signer
 from younit.auth import IdentityProvider, TokenStore
-from younit.config import _BASE_URL, Settings
+from younit.config import Settings
 from younit.endpoints import account as _account
 from younit.endpoints import funds as _funds
 from younit.endpoints import market_data as _market_data
 from younit.endpoints import orders as _orders
 from younit.endpoints import trading as _trading
 from younit.enums import (
+    MARKET_NAMES,
     SECURITY_CLASS_NAMES,
     ChartPeriod,
     ExecutionTerm,
@@ -49,23 +62,42 @@ from younit.enums import (
     OrderVia,
     SubOrderVia,
 )
-from younit.exceptions import ConfigError, OrderRejected
+from younit.exceptions import APIError, ConfigError, EFGError, OrderRejected, StreamingError
 from younit.http import BearerTokenAuth, build_default_headers, build_httpx_client, raise_for_status
 from younit.logging import configure_logging, get_logger
 from younit.models.account import AccountInfo
 from younit.models.funds import Fund, FundOrderHistoryEntry, FundPerformance
-from younit.models.market_data import HistoricalCandle, Quote, StockInfo
+from younit.models.market_data import HistoricalCandle, LivePrice, Quote, StockInfo
 from younit.models.orders import FundOrderRequest, Order, OrderHistoryEntry, OrderRequest
 from younit.models.portfolio import BuyingPower, FundPosition, PortfolioSummary, Position
-from younit.models.streaming import MarketUpdate, Subscription, SymbolUpdate, TopMover
+from younit.models.streaming import (
+    MarketUpdate,
+    Subscription,
+    SymbolUpdate,
+    TopMover,
+    TradeUpdate,
+)
+from younit.paper.broker import PAPER_PROFILE_ID, PaperBroker
 from younit.streaming.client import StreamingClient
 from younit.symbols import SymbolCache
 
 _log = get_logger(__name__)
 
+PAPER_TRADING_LOG_LINE = "PAPER TRADING: orders are simulated locally, no real orders are sent."
+LIVE_PRICE_FALLBACK_MESSAGE = (
+    "live_price: no streaming update in time, using the REST quote; "
+    "the price may be the previous close."
+)
+# today_candles: the trade-tape replay is over once no trade arrives for this long;
+# with no trade at all after _TAPE_FIRST_TRADE_WAIT there are none yet today.
+_TAPE_QUIET_SECONDS = 1.0
+_TAPE_FIRST_TRADE_WAIT = 3.0
+
 # Same Africa/Cairo convention used for datetime parsing elsewhere in the SDK
 # (see models/funds.py, models/market_data.py).
 _CAIRO_TZ = ZoneInfo("Africa/Cairo")
+# Order.status_text when the order was accepted but its status could not be read.
+_CONFIRM_FAILED_STATUS = "Placed; status unknown, check list_orders"
 
 # sell()'s friendly `settlement` string -> OperationType, mirroring the
 # `expire` string convention. "t0" and "same_day" are aliases for the same
@@ -107,6 +139,52 @@ def _parse_next_working_day(message: str) -> datetime | None:
     return None
 
 
+def _check_order_inputs(
+    qty: object,
+    price: object = None,
+    expire: object = "day",
+    *,
+    price_required: bool = False,
+    amend: bool = False,
+) -> str:
+    """Validate order inputs before any request, raising InvalidOrder (never pydantic).
+
+    Args:
+        qty: Quantity; must be an int (not bool) above 0. None is allowed only for amends.
+        price: Price in EGP; when given it must be a finite number above 0.
+        expire: ``"day"`` or ``"gtd"``, in any letter case.
+        price_required: True for fund orders, which have no market price.
+        amend: True for amends: qty and price are optional but one is required.
+
+    Returns:
+        ``expire`` normalized to ``"day"`` or ``"gtd"``.
+    """
+    import math
+
+    from younit.exceptions import InvalidOrder
+
+    if amend and qty is None and price is None:
+        raise InvalidOrder("Amend needs a new qty or a new price (or both).")
+    if not (amend and qty is None) and (
+        isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0
+    ):
+        raise InvalidOrder(f"qty must be a positive integer, got {qty!r}")
+    if price is None:
+        if price_required:
+            raise InvalidOrder("price is required.")
+    elif (
+        isinstance(price, bool)
+        or not isinstance(price, (int, float))
+        or not math.isfinite(price)
+        or price <= 0
+    ):
+        raise InvalidOrder(f"price must be a positive number, got {price!r}")
+    normalized = expire.strip().lower() if isinstance(expire, str) else None
+    if not amend and normalized not in ("day", "gtd"):
+        raise InvalidOrder(f"expire must be 'day' or 'gtd', got {expire!r}")
+    return normalized or "day"
+
+
 class Client:
     """Synchronous client for the Younit Trading API.
 
@@ -118,8 +196,8 @@ class Client:
     Args:
         trading_id: Trading identifier. Overrides ``TRADING_ID``.
         api_key: Authentication secret. Overrides ``API_KEY``.
-        simulation: Temporarily disabled in this version while simulation mode
-            is being verified; passing True raises ``ConfigError``. Leave unset.
+        simulation: If True, uses simulation mode (X-Server-Select: simulation).
+            Overrides ``EFG_SIMULATION``. Defaults to False.
         company_code: Company code header. Overrides ``EFG_COMPANY_CODE``.
         accept_language: Language header. Overrides ``EFG_ACCEPT_LANGUAGE``.
         timeout_seconds: Request timeout. Overrides ``EFG_TIMEOUT_SECONDS``.
@@ -128,10 +206,18 @@ class Client:
             Defaults to False (authenticates on construction).
         lazy_symbols: If True, defers symbol cache loading until first resolve.
             Defaults to False (loads on construction).
+        profile_id: Optional override for the trading profile ID used by
+            buy/sell, amend, cancel, order history and list_orders. When given,
+            no lookup call is made. Never read from the environment. When
+            omitted, it is read from the embedded-trading balance endpoint,
+            falling back to buying power, and cached for the session.
+        paper_trading: If True, orders and account data are simulated locally
+            with a paper account; market data stays live and no order is ever
+            sent. Overrides ``EFG_PAPER_TRADING``. Defaults to False.
 
     Raises:
-        ConfigError: If required credentials are missing, or if the temporarily
-            disabled ``simulation`` setting is enabled.
+        ConfigError: If required credentials are missing, or profile_id is
+            not a positive integer.
         InvalidCredentials: If TRADING_ID or API_KEY is rejected.
         AuthError: On any other authentication failure.
     """
@@ -148,8 +234,21 @@ class Client:
         token_store: TokenStore | None = None,
         lazy_auth: bool = False,
         lazy_symbols: bool = False,
+        profile_id: int | None = None,
+        paper_trading: bool | None = None,
         _base_url_override: str | None = None,  # internal/staging use only; not read from env
+        _environment: Environment | None = None,  # internal use only; not read from env
+        _signer: Signer | None = None,  # tests and internal use only; not read from env
+        _signing_policy: SigningPolicy = SigningPolicy.ORDERS_ONLY,  # code only; not from env
     ) -> None:
+        if _environment is not None and _base_url_override is not None:
+            raise ConfigError("Pass either _environment or _base_url_override, not both.")
+        if profile_id is not None and (
+            isinstance(profile_id, bool) or not isinstance(profile_id, int) or profile_id <= 0
+        ):
+            raise ConfigError("profile_id must be a positive integer.")
+        environment = _environment if _environment is not None else PRODUCTION
+
         # Build settings from constructor args + env vars
         kwargs: dict[str, Any] = {}
         if trading_id is not None:
@@ -164,34 +263,89 @@ class Client:
             kwargs["accept_language"] = accept_language
         if timeout_seconds is not None:
             kwargs["timeout_seconds"] = timeout_seconds
+        if paper_trading is not None:
+            kwargs["paper_trading"] = paper_trading
 
         try:
             self._settings = Settings(**kwargs)
         except ValidationError as exc:
             details = "; ".join(
                 f"{error['loc'][0]}: {error['msg']}"
+                if error["loc"]
+                # Model-level errors (e.g. simulation + paper trading) have no field.
+                else error["msg"].removeprefix("Value error, ")
                 for error in exc.errors(include_input=False, include_context=False)
             )
             raise ConfigError(f"Invalid configuration: {details}") from None
-        self._base_url = _base_url_override if _base_url_override is not None else _BASE_URL
+        self._base_url = (
+            _base_url_override if _base_url_override is not None else environment.api_base_url
+        )
+        self._environment = environment
 
         configure_logging(
             level=self._settings.log_level,
             debug=self._settings.debug,
         )
+        _log.info("client_mode", mode="simulation" if self._settings.simulation else "real")
+        if self._settings.paper_trading:
+            _log.warning(PAPER_TRADING_LOG_LINE)
+        if environment != PRODUCTION:
+            _log.warning(
+                "non_production_environment",
+                name=environment.name,
+                api_url=environment.api_base_url,
+                token_url=environment.token_url,
+                streaming_url=environment.streaming_url,
+            )
 
         self._http = build_httpx_client(self._settings)
         self._default_headers = build_default_headers(self._settings)
-        self._auth = IdentityProvider(self._settings, self._http, store=token_store)
-        self._symbols = SymbolCache(self._settings.default_market_id)
+        self._auth = IdentityProvider(
+            self._settings, self._http, store=token_store, token_url=environment.token_url
+        )
+        default_market = self._settings.default_market_id
+        self._symbols = SymbolCache((default_market, *self._settings.symbol_market_ids))
         self._cached_profile_id: int | None = None
+        self._profile_id_override: int | None = profile_id
+        self._paper: PaperBroker | None = None
         self.streaming: StreamingClient = StreamingClient(
             settings=self._settings,
             token_getter=self._get_token_and_notify_streaming,
-            symbol_resolver=self._resolve,
+            symbol_resolver=self._resolve_stock_id,
             profile_id_getter=self._get_profile_id,
+            streaming_url=environment.streaming_url,
+            name_lookup=self._symbols.name_for,
         )
-        self._http.auth = BearerTokenAuth(self._authorization, self._refresh_authorization)
+        self._signer: Signer | None = _signer
+        self._device = DeviceBinding(
+            http=self._http,
+            base_url=self._base_url,
+            default_headers=self._default_headers,
+            settings=self._settings,
+            signer=self._get_signer,
+        )
+        self._trading = TradingSession(self._device)
+        read_only_auth = BearerTokenAuth(self._authorization, self._refresh_authorization)
+        if self._settings.paper_trading:
+            # Paper mode never signs or enrolls: read-only auth only, orders stay local.
+            self._http.auth = read_only_auth
+            self._paper = PaperBroker.from_client(self)
+            self.streaming._paper_orders = self._paper
+        else:
+            self._http.auth = RequestAuth(
+                read_only=read_only_auth,
+                trading=TradingAuth(
+                    session=self._trading,
+                    binding=self._device,
+                    signer=self._get_signer,
+                    enroll=self.enroll_device,
+                    base_path=urlsplit(self._base_url).path.rstrip("/"),
+                    authorization=self._authorization,
+                    refresh_authorization=self._refresh_authorization,
+                ),
+                policy=_signing_policy,
+                api_base_url=self._base_url,
+            )
 
         if not lazy_auth:
             self._auth.authenticate()
@@ -213,6 +367,51 @@ class Client:
         """Close the underlying HTTP client and disconnect streaming."""
         self.streaming.disconnect()
         self._http.close()
+
+    # ------------------------------------------------------------------
+    # Public: device binding
+    # ------------------------------------------------------------------
+
+    def _get_signer(self) -> Signer:
+        """Create the signer on first use, so read-only usage never touches it."""
+        if self._signer is None:
+            self._signer = Signer()
+        return self._signer
+
+    def enroll_device(self) -> dict[str, Any]:
+        """Enroll this computer for trading.
+
+        Each account trades from one enrolled computer. Enrolling registers
+        the chip key with the server and shows a Windows administrator prompt
+        once, to compute the activation secret. With the default EFG gateway
+        design the device then stays pending until the next signed order
+        request, which carries the secret (``X-Activation``) and completes the
+        activation; the SDK never sends an order by itself. The pending secret
+        is kept in the local device state, so a restart does not lose it.
+
+        Returns:
+            ``{"device_id": ..., "status": "pending_activation"}`` after a new
+            enrollment, or ``{"device_id": ..., "status": "enrolled"}`` when the
+            server already knows this computer (or with the signed login design).
+
+        Raises:
+            DeviceBindingError: A subclass describing why enrollment failed.
+        """
+        result, token = self._device.enroll()
+        if token is not None:
+            self._trading.set_token(token)
+        return result
+
+    def device_status(self) -> dict[str, Any]:
+        """Local enrollment state plus the signer's chip and key status (no server call).
+
+        Never includes the activation secret.
+        """
+        status = self._device.local_status()
+        signer_status = self._get_signer().status()
+        status["chip"] = signer_status.get("chip")
+        status["key"] = signer_status.get("key")
+        return status
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -285,44 +484,139 @@ class Client:
         raise_for_status(response)
         return response
 
-    def _resolve(self, symbol: str) -> int:
-        """Resolve a ticker to its integer stockId.
+    def _resolve(self, symbol: str, market_id: int | None = None) -> tuple[int, int]:
+        """Resolve a ticker to ``(market_id, stock_id)``.
 
         Args:
             symbol: Ticker string (case-insensitive).
+            market_id: Only look in this market. If None, the ticker must be
+                listed in exactly one of the configured markets.
 
         Returns:
-            Integer stockId.
+            ``(market_id, stock_id)``.
 
         Raises:
             InvalidSymbol: If the ticker is not found.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
         """
         if not self._symbols.is_loaded:
             self._load_symbols()
-        return self._symbols.resolve(symbol)
+        return self._symbols.resolve(symbol, market_id)
 
-    def _load_symbols(self) -> None:
-        """Load the symbol cache from the API."""
-        raw = _market_data.list_market_stocks(
-            self._http,
-            self._base_url,
-            self._default_headers,
-            token=self._token(),
-            market_id=self._settings.default_market_id,
-        )
-        self._symbols.load(raw)
+    def _resolve_stock_id(self, symbol: str) -> int:
+        """Resolve a ticker to its stock_id only (streaming items are keyed by stock_id)."""
+        return self._resolve(symbol)[1]
 
-    def _get_profile_id(self) -> int | None:
-        """Return the cached profileId, fetching it via buying_power if needed."""
+    def _load_symbols(self, market_ids: Sequence[int] | None = None) -> None:
+        """Load the symbol cache from the API.
+
+        Args:
+            market_ids: Markets to (re)load. If None, load the configured
+                markets that were not attempted yet (lazy first use).
+
+        The default market must load (its errors propagate). Any other market
+        that fails is logged once and recorded as failed, and is retried only
+        by :meth:`refresh_symbols`.
+        """
+        if market_ids is None:
+            attempted = self._symbols.loaded_market_ids | set(self._symbols.failed_markets)
+            market_ids = [mid for mid in self._symbols.market_ids if mid not in attempted]
+        for mid in market_ids:
+            try:
+                raw = _market_data.list_market_stocks(
+                    self._http,
+                    self._base_url,
+                    self._default_headers,
+                    token=self._token(),
+                    market_id=mid,
+                )
+            except (APIError, httpx.HTTPError, ValueError) as exc:
+                if mid == self._symbols.primary_market_id:
+                    raise
+                reason = f"{type(exc).__name__}: {exc}"
+                _log.warning("symbol_market_load_failed", market_id=mid, error=reason)
+                self._symbols.mark_failed(mid, reason)
+                continue
+            self._symbols.load(raw, market_id=mid)
+
+    def _get_profile_id(self, stock_id: int | None = None, *, strict: bool = False) -> int | None:
+        """Return the profileId: override, cache, then a lookup that depends on the mode.
+
+        Real mode asks buying power first and the balance endpoint as fallback (balance
+        fails intermittently on production). Simulation mode asks balance first, since
+        buying power is blocked there.
+
+        Args:
+            stock_id: Stock to look up with; defaults to the first cached symbol.
+            strict: Let buying-power errors propagate (order placement) instead of
+                logging them and returning None. In real mode the error is raised only
+                if the balance fallback also finds no profile ID.
+        """
+        if self._paper is not None:
+            return PAPER_PROFILE_ID
+        if self._profile_id_override is not None:
+            return self._profile_id_override
         if self._cached_profile_id is not None:
             return self._cached_profile_id
-        if not self._symbols.is_loaded:
-            self._load_symbols()
-        # Pick any stock from the symbol cache to fetch the profile_id
-        symbols = self._symbols.all_symbols()
-        if not symbols:
+        if stock_id is None:
+            if not self._symbols.is_loaded:
+                self._load_symbols()
+            # Pick any default-market (EGX) stock to look the profile_id up with,
+            # so balance/buying power are asked about the same market as before.
+            default_market = self._settings.default_market_id
+            symbols = self._symbols.all_symbols(default_market)
+            if not symbols:
+                return None
+            _, stock_id = self._symbols.resolve(symbols[0], default_market)
+
+        if self._settings.simulation:
+            profile_id = self._balance_profile_id(stock_id)
+            if profile_id is None:
+                profile_id = self._buying_power_profile_id(stock_id, strict=strict)
+        else:
+            buying_power_error: Exception | None = None
+            try:
+                profile_id = self._buying_power_profile_id(stock_id, strict=True)
+            except Exception as exc:
+                _log.warning("profile_id_fetch_failed", exc_info=True)
+                buying_power_error = exc
+                profile_id = None
+            if profile_id is None:
+                profile_id = self._balance_profile_id(stock_id)
+            if profile_id is None and strict and buying_power_error is not None:
+                raise buying_power_error
+        if profile_id is not None:
+            self._cached_profile_id = profile_id
+        return profile_id
+
+    def _balance_profile_id(self, stock_id: int) -> int | None:
+        try:
+            return _trading.get_balance_profile_id(
+                self._http,
+                self._base_url,
+                self._default_headers,
+                token=self._token(),
+                stock_id=stock_id,
+                market_id=self._settings.default_market_id,
+            )
+        except APIError as exc:
+            # A plain-text error body leaves only "HTTP <status>" in exc.message.
+            message = exc.message
+            if message == f"HTTP {exc.status_code}" and exc.response_body:
+                message = exc.response_body
+            _log.warning(
+                "profile_id_balance_failed",
+                error=type(exc).__name__,
+                status=exc.status_code,
+                message=message.strip()[:200],
+            )
             return None
-        stock_id = self._symbols.resolve(symbols[0])
+        except (httpx.HTTPError, ValueError) as exc:
+            _log.warning("profile_id_balance_failed", error=type(exc).__name__)
+            return None
+
+    def _buying_power_profile_id(self, stock_id: int, *, strict: bool) -> int | None:
         try:
             bp = _trading.get_buying_power(
                 self._http,
@@ -332,11 +626,12 @@ class Client:
                 stock_id=stock_id,
                 market_id=self._settings.default_market_id,
             )
-            if bp.profile_id is not None:
-                self._cached_profile_id = bp.profile_id
         except Exception:
+            if strict:
+                raise
             _log.warning("profile_id_fetch_failed", exc_info=True)
-        return self._cached_profile_id
+            return None
+        return bp.profile_id
 
     # ------------------------------------------------------------------
     # Public: symbol management
@@ -345,14 +640,29 @@ class Client:
     def refresh_symbols(self, market_id: int | None = None) -> None:
         """Rebuild the ticker→stockId symbol cache from the API.
 
-        Call this if you suspect the cache is stale (e.g. after a new listing).
+        Call this if you suspect the cache is stale (e.g. after a new listing),
+        or to retry a market that failed to load.
 
         Args:
-            market_id: Market to refresh. Defaults to the configured default.
+            market_id: Market to reload; the other cached markets are kept.
+                If None, reload every configured market (see :meth:`markets`).
         """
-        if market_id is not None:
-            self._symbols = SymbolCache(market_id)
-        self._load_symbols()
+        if market_id is None:
+            self._load_symbols(self._symbols.market_ids)
+        else:
+            self._load_symbols((market_id,))
+
+    def markets(self) -> dict[int, str | None]:
+        """Markets whose tickers are resolved by symbol, with their short names.
+
+        No API call. Configured via ``default_market_id`` and
+        ``symbol_market_ids`` (default EGX and NILEX).
+
+        Returns:
+            ``{market_id: short name}``, e.g. ``{1: "EGX", 18: "NILEX"}``. A
+            market not in :data:`~younit.enums.MARKET_NAMES` maps to None.
+        """
+        return {mid: MARKET_NAMES.get(mid) for mid in self._symbols.market_ids}
 
     # ------------------------------------------------------------------
     # Public: account and portfolio
@@ -362,13 +672,13 @@ class Client:
     def profile_id(self) -> int | None:
         """The trading profile ID for this account.
 
-        Resolved lazily on first access (may trigger a buying_power()
-        call on an arbitrary symbol from the loaded symbol cache if not
-        already cached from a prior buy()/sell()/buying_power() call
-        this session). Cached after first successful resolution — the
-        underlying API call happens at most once per Client instance,
-        since a single account has one profile_id that doesn't change
-        during the session.
+        Resolved lazily on first access, in this order: the ``profile_id``
+        constructor override; the cached value (from a prior lookup,
+        buy()/sell() or buying_power() call); the embedded-trading balance
+        endpoint for an arbitrary symbol from the loaded symbol cache; and
+        finally buying_power() on that symbol. Cached after the first
+        successful resolution, since a single account has one profile_id
+        that doesn't change during the session.
 
         Returns:
             The resolved profile_id, or None if it cannot be resolved
@@ -389,6 +699,35 @@ class Client:
         docstring for the removal checklist.
         """
         return _security_class_snapshot.snapshot_captured_at()
+
+    # ------------------------------------------------------------------
+    # Public: paper trading
+    # ------------------------------------------------------------------
+
+    @property
+    def paper_trading(self) -> bool:
+        """True when orders and account data are simulated locally (paper trading)."""
+        return self._paper is not None
+
+    def paper_reset(self, cash: float = 500_000) -> PortfolioSummary:
+        """Erase the paper account and start again with ``cash`` EGP.
+
+        ``state.json`` is backed up with a timestamp first, and a "reset" line
+        is written to the paper history. Only available in paper trading mode.
+
+        Returns:
+            The new paper :class:`~younit.models.portfolio.PortfolioSummary`.
+
+        Raises:
+            ConfigError: If paper trading is off.
+            ValueError: If ``cash`` is not a positive number.
+        """
+        if self._paper is None:
+            raise ConfigError(
+                "paper_reset() is only available with paper trading on "
+                "(EFG_PAPER_TRADING=true or Client(paper_trading=True))."
+            )
+        return self._paper.reset(cash)
 
     def account_info(self) -> AccountInfo:
         """Fetch the client's account information.
@@ -420,6 +759,8 @@ class Client:
         Raises:
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.portfolio(market_id)
         return _account.get_portfolio_summary(
             self._http,
             self._base_url,
@@ -441,6 +782,8 @@ class Client:
         Raises:
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.positions(market_id)
         return _account.get_stock_positions(
             self._http,
             self._base_url,
@@ -453,8 +796,10 @@ class Client:
         """Fetch the client's position for a specific stock.
 
         Args:
-            symbol: EGX ticker symbol (e.g. ``"COMI"``).
-            market_id: Market identifier. Defaults to configured default (1 = EGX).
+            symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
+            market_id: Market to resolve the ticker in and read the portfolio
+                of. If None, the ticker's own market is used (it must be
+                listed in only one market).
 
         Returns:
             :class:`~younit.models.portfolio.Position` if a position exists,
@@ -462,10 +807,12 @@ class Client:
 
         Raises:
             InvalidSymbol: If the ticker is not in the symbol map.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
-        for pos in self.positions(market_id=market_id):
+        resolved_market, stock_id = self._resolve(symbol, market_id)
+        for pos in self.positions(market_id=resolved_market):
             if pos.stock_id == stock_id:
                 return pos
         return None
@@ -534,6 +881,8 @@ class Client:
         Raises:
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.fund_positions(market_id)
         return _account.get_fund_positions(
             self._http,
             self._base_url,
@@ -561,14 +910,16 @@ class Client:
                 return pos
         return None
 
-    def buying_power(self, symbol: str) -> BuyingPower:
+    def buying_power(self, symbol: str, market_id: int | None = None) -> BuyingPower:
         """Fetch buying power and profile information for a stock.
 
         This is step 1 of the 3-call order placement flow. The ``profile_id``
         in the response is required when placing an order.
 
         Args:
-            symbol: EGX ticker symbol (e.g. ``"COMI"``).
+            symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
+            market_id: Market to resolve the ticker in. If None, the ticker's
+                own market is used (it must be listed in only one market).
 
         Returns:
             :class:`~younit.models.portfolio.BuyingPower` with ``profile_id``
@@ -576,16 +927,20 @@ class Client:
 
         Raises:
             InvalidSymbol: If the ticker is not in the symbol map.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
+        if self._paper is not None:
+            return self._paper.buying_power(symbol, market_id)
+        resolved_market, stock_id = self._resolve(symbol, market_id)
         bp = _trading.get_buying_power(
             self._http,
             self._base_url,
             self._default_headers,
             token=self._token(),
             stock_id=stock_id,
-            market_id=self._settings.default_market_id,
+            market_id=resolved_market,
         )
         if bp.profile_id is not None:
             self._cached_profile_id = bp.profile_id
@@ -595,46 +950,204 @@ class Client:
     # Public: market data
     # ------------------------------------------------------------------
 
-    def quote(self, symbol: str) -> Quote:
+    def quote(self, symbol: str, market_id: int | None = None) -> Quote:
         """Get the current price snapshot for a stock.
 
-        Fetches live trading parameters including last price, min/max allowed
-        order prices, intraday flag, and T+1 settlement flag.
+        Fetches the trading parameters: last price, min/max allowed order
+        prices, intraday flag, and T+1 settlement flag.
+
+        ``quote().last`` can be the previous close during market hours. For
+        the current price use :meth:`live_price` (or streaming,
+        ``client.streaming.subscribe_quote``). Use ``quote`` for the price
+        band and the trading flags.
 
         Args:
-            symbol: EGX ticker symbol (e.g. ``"COMI"`` for Commercial Intl Bank).
+            symbol: Ticker symbol (e.g. ``"COMI"`` on EGX, ``"HBCO"`` on NILEX).
+            market_id: Market to resolve the ticker in. If None, the ticker's
+                own market is used (it must be listed in only one market).
 
         Returns:
-            :class:`~younit.models.market_data.Quote` with price in EGP.
+            :class:`~younit.models.market_data.Quote` with price in EGP,
+            including ``market_id`` and ``market_name`` (``"EGX"``/``"NILEX"``).
 
         Raises:
             InvalidSymbol: If the ticker is not found.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
-        return _market_data.get_stock_trading_info(
+        resolved_market, stock_id = self._resolve(symbol, market_id)
+        quote = _market_data.get_stock_trading_info(
             self._http,
             self._base_url,
             self._default_headers,
             token=self._token(),
-            market_id=self._settings.default_market_id,
+            market_id=resolved_market,
             stock_id=stock_id,
-            symbol=symbol.upper(),
+            symbol=symbol.strip().upper(),
         )
+        if quote.market_id is None:
+            quote.market_id = resolved_market
+        quote.market_name = MARKET_NAMES.get(quote.market_id)
+        return quote
 
-    def stock_info(self, symbol: str) -> Quote:
+    def live_price(
+        self, symbol: str, timeout: float = 3.0, *, market_id: int | None = None
+    ) -> LivePrice:
+        """Get the current price of a stock from the live feed.
+
+        Opens a one-off streaming quote subscription, takes the first update
+        and unsubscribes. Use this instead of :meth:`quote` whenever you need
+        the current price: ``quote().last`` can be the previous close during
+        market hours. Streaming does not count toward the API rate limits.
+
+        If no update arrives within ``timeout`` seconds (connection included),
+        it falls back to :meth:`quote` with ``source="rest"`` and logs a
+        warning that the price may be the previous close.
+
+        Args:
+            symbol: Ticker symbol (e.g. ``"COMI"``).
+            timeout: Seconds to wait for the live feed. Default 3.
+            market_id: Market to resolve the ticker in (see :meth:`quote`).
+
+        Returns:
+            :class:`~younit.models.market_data.LivePrice` with ``last``,
+            ``bid``, ``ask``, today's ``min_price``/``max_price``,
+            ``previous_close`` and ``source`` (``"stream"`` or ``"rest"``).
+
+        Raises:
+            InvalidSymbol: If the ticker is not found.
+            AmbiguousSymbol: If the ticker is in several markets and
+                ``market_id`` is None.
+            APIError: On HTTP error in the REST fallback.
+        """
+        key = (symbol, market_id)
+        return self._live_prices([key], timeout, strict=True)[key]
+
+    def _live_prices(
+        self,
+        requests: Sequence[tuple[str, int | None]],
+        timeout: float = 3.0,
+        *,
+        strict: bool = False,
+    ) -> dict[tuple[str, int | None], LivePrice]:
+        """Current prices for several ``(symbol, market_id)`` pairs, fetched together.
+
+        Subscribes to all of them at once, waits up to ``timeout`` for every
+        first update, then unsubscribes. Pairs without an update fall back to
+        the REST quote (one warning per call). With ``strict=False`` a pair that
+        cannot be resolved or priced is left out of the result; with
+        ``strict=True`` its error is raised.
+        """
+        targets: dict[tuple[str, int | None], tuple[str, int, int]] = {}
+        for key in dict.fromkeys(requests):
+            symbol, market_id = key
+            try:
+                resolved_market, stock_id = self._resolve(symbol, market_id)
+            except EFGError as exc:
+                if strict:
+                    raise
+                _log.warning("live_price_unresolved", symbol=symbol, error=type(exc).__name__)
+                continue
+            targets[key] = (symbol.strip().upper(), resolved_market, stock_id)
+
+        updates: dict[tuple[str, int | None], SymbolUpdate] = {}
+        guard = threading.Lock()
+        all_arrived = threading.Event()
+
+        def _collector(key: tuple[str, int | None]) -> Callable[[SymbolUpdate], None]:
+            def _on_update(update: SymbolUpdate) -> None:
+                with guard:
+                    if key in updates:
+                        return
+                    updates[key] = update
+                    if len(updates) >= len(targets):
+                        all_arrived.set()
+
+            return _on_update
+
+        subs: list[Subscription] = []
+        if targets:
+            deadline = time.monotonic() + max(timeout, 0.0)
+            try:
+                if not self.streaming.is_connected():
+                    self.streaming.connect(timeout=max(deadline - time.monotonic(), 0.01))
+                for key, (ticker, _market, stock_id) in targets.items():
+                    subs.append(self.streaming._subscribe_symbol(stock_id, ticker, _collector(key)))
+                all_arrived.wait(max(deadline - time.monotonic(), 0.0))
+            except StreamingError as exc:
+                _log.debug("live_price_stream_failed", error=type(exc).__name__)
+            finally:
+                for sub in subs:
+                    try:
+                        self.streaming.unsubscribe(sub)
+                    except StreamingError as exc:
+                        _log.debug("live_price_unsubscribe_failed", error=type(exc).__name__)
+
+        result: dict[tuple[str, int | None], LivePrice] = {}
+        with guard:
+            arrived = dict(updates)
+        for key, (ticker, resolved_market, stock_id) in targets.items():
+            update = arrived.get(key)
+            if update is None:
+                continue
+            last = update.last if update.last is not None else update.previous_close
+            result[key] = LivePrice(
+                symbol=ticker,
+                name=update.name or self._symbols.name_for(ticker, resolved_market),
+                stock_id=stock_id,
+                market_id=resolved_market,
+                last=last or 0.0,
+                bid=update.bid,
+                ask=update.ask,
+                min_price=update.min_price or 0.0,
+                max_price=update.max_price or 0.0,
+                previous_close=update.previous_close,
+                source="stream",
+            )
+
+        missing = [key for key in targets if key not in result]
+        if missing:
+            _log.warning(
+                LIVE_PRICE_FALLBACK_MESSAGE,
+                symbols=[targets[key][0] for key in missing],
+                timeout=timeout,
+            )
+        for key in missing:
+            ticker, resolved_market, stock_id = targets[key]
+            try:
+                quote = self.quote(ticker, resolved_market)
+            except EFGError as exc:
+                if strict:
+                    raise
+                _log.warning("live_price_quote_failed", symbol=ticker, error=type(exc).__name__)
+                continue
+            result[key] = LivePrice(
+                symbol=ticker,
+                name=quote.name or self._symbols.name_for(ticker, resolved_market),
+                stock_id=quote.stock_id if quote.stock_id is not None else stock_id,
+                market_id=quote.market_id if quote.market_id is not None else resolved_market,
+                last=quote.last,
+                min_price=quote.min_price,
+                max_price=quote.max_price,
+                source="rest",
+            )
+        return result
+
+    def stock_info(self, symbol: str, market_id: int | None = None) -> Quote:
         """Get detailed trading information for a stock.
 
         Alias for :meth:`quote`. Returns the same data including
         price limits needed for limit order validation.
 
         Args:
-            symbol: EGX ticker symbol.
+            symbol: Ticker symbol.
+            market_id: Market to resolve the ticker in (see :meth:`quote`).
 
         Returns:
             :class:`~younit.models.market_data.Quote`.
         """
-        return self.quote(symbol)
+        return self.quote(symbol, market_id)
 
     def top_gainers(self, market_id: int | None = None, limit: int = 10) -> list[StockInfo]:
         """Get the top gaining stocks for a market.
@@ -722,13 +1235,13 @@ class Client:
         for why it can't be inferred from ``security_class_name`` alone).
 
         Args:
-            market_id: Market identifier. Defaults to configured default (1 = EGX).
+            market_id: Market identifier. Defaults to configured default (1 = EGX);
+                pass 18 for NILEX (see :meth:`markets`).
 
         Returns:
-            List of :class:`~younit.models.market_data.StockInfo`.
+            List of :class:`~younit.models.market_data.StockInfo`, each with
+            ``market_name`` set (``"EGX"``/``"NILEX"``, None if unknown).
         """
-        # market_id=None resolves to default_market_id (1 = EGX). The parameter
-        # is kept for future multi-market support, but only EGX is meaningful today.
         mid = market_id if market_id is not None else self._settings.default_market_id
         raw = _market_data.list_market_stocks(
             self._http,
@@ -746,9 +1259,13 @@ class Client:
             if "stockName" not in item and "name" in item:
                 item["stockName"] = item["name"]
             if "symbol" not in item:
-                reuter = item.get("reuterCode") or ""
-                item["symbol"] = reuter.split(".")[0] or None
-            result.append(StockInfo.model_validate(item))
+                reuter = (item.get("reuterCode") or "").strip()
+                item["symbol"] = reuter.split(".")[0].strip() or None
+            stock = StockInfo.model_validate(item)
+            if stock.market_id is None:
+                stock.market_id = mid
+            stock.market_name = MARKET_NAMES.get(stock.market_id)
+            result.append(stock)
         self._enrich_security_classes(result)
         same_day_ids = self._fetch_same_day_eligible_stock_ids(mid)
         for stock in result:
@@ -867,13 +1384,25 @@ class Client:
         date_from: str | None = None,
         date_to: str | None = None,
     ) -> list[HistoricalCandle]:
-        """Get historical OHLCV price data for a stock.
+        """Get historical OHLCV candles for a stock.
 
-        Calls ``GET /api/charts/GetChartingHistoricalDataFeed``.
+        Calls ``GET /api/charts/GetChartingHistoricalDataFeed``. Values are passed
+        through as the feed returns them.
+
+        Notes on the feed:
+            - ``period`` is the candle size (one candle per day, week, month or
+              year), not a look-back window. Use ``date_from``/``date_to`` to
+              choose the range.
+            - ``open`` is usually the previous candle's close, not the first
+              trade of the period, so it can lie outside that candle's
+              ``high``/``low``.
+            - ``close`` is the last trade price of the period.
+            - Today's daily candle appears in the feed on the next trading day.
+              For today's prices use :meth:`quote` or live streaming.
 
         Args:
             symbol: EGX ticker symbol (e.g. ``"COMI"``)
-            period: Look-back window. One of :class:`~younit.enums.ChartPeriod`
+            period: Candle size. One of :class:`~younit.enums.ChartPeriod`
                 (``Day``, ``Week``, ``Month``, ``Year``). Defaults to ``Month``.
             date_from: Start date in ``YYYY-MM-DD`` format (e.g. ``"2026-06-05"``).
             date_to: End date in ``YYYY-MM-DD`` format (e.g. ``"2026-06-30"``).
@@ -886,7 +1415,7 @@ class Client:
             InvalidSymbol: If the ticker is not found.
             APIError: On HTTP error.
         """
-        stock_id = self._resolve(symbol)
+        _, stock_id = self._resolve(symbol)
         period_str = period.value if isinstance(period, ChartPeriod) else str(period)
         return _market_data.get_historical_prices(
             self._http,
@@ -899,20 +1428,131 @@ class Client:
             date_to=date_to,
         )
 
+    def today_candles(
+        self,
+        symbol: str,
+        minutes: int = 1,
+        timeout: float = 10.0,
+        *,
+        market_id: int | None = None,
+    ) -> list[HistoricalCandle]:
+        """Today's intraday OHLCV candles, built from the exchange trade tape.
+
+        Subscribes to the trade tape, collects the day's trades so far (the
+        server replays them on subscribe) until no new trade arrives for about
+        a second or ``timeout`` passes, then unsubscribes. Trades are
+        de-duplicated, sorted by time and grouped into candles.
+
+        Use this for today's prices: :meth:`historical_prices` only has past
+        days, and its daily ``open`` is the previous close. Streaming does not
+        count toward the API rate limits.
+
+        Args:
+            symbol: Ticker symbol (e.g. ``"ATLC"``).
+            minutes: Candle size: a divisor of 60 (1, 5, 15, 30, 60, ...) or a
+                multiple of 60 up to the session length (270). Default 1.
+            timeout: Maximum seconds to collect trades. Default 10.
+            market_id: Market to resolve the ticker in (see :meth:`quote`).
+
+        Returns:
+            Candles oldest first. ``open`` is the first trade, ``close`` the
+            last, ``volume`` the sum; ``timestamp`` is the candle start in
+            Africa/Cairo time. Empty if there are no trades yet today (before
+            the open, or a holiday).
+
+        Raises:
+            ValueError: If ``minutes`` is not a valid candle size.
+            InvalidSymbol: If the ticker is not found.
+            ConnectionFailed: If the streaming connection cannot be made.
+        """
+        _trade_tape.validate_minutes(minutes)
+        return _trade_tape.build_candles(
+            self._today_trades(symbol, timeout, market_id=market_id), minutes
+        )
+
+    def today_open(
+        self, symbol: str, timeout: float = 10.0, *, market_id: int | None = None
+    ) -> float | None:
+        """Today's real opening price: the price of the first trade of the day.
+
+        Read from the trade tape (see :meth:`today_candles`). This is not the
+        ``open`` field of the streaming quote (``SymbolUpdate.open``), which is
+        the previous close on this feed, nor the daily ``open`` of
+        :meth:`historical_prices`.
+
+        Returns:
+            The first trade's price in EGP, or None if there are no trades yet today.
+        """
+        trades = self._today_trades(symbol, timeout, market_id=market_id)
+        return trades[0][1].price if trades else None
+
+    def _today_trades(
+        self, symbol: str, timeout: float = 10.0, *, market_id: int | None = None
+    ) -> list[_trade_tape.TimedTrade]:
+        """Today's trades so far from the trade tape, de-duplicated and sorted by time."""
+        _, stock_id = self._resolve(symbol, market_id)
+        events: list[TradeUpdate] = []
+        guard = threading.Lock()
+        last_arrival: list[float] = []
+
+        def _on_update(update: TradeUpdate) -> None:
+            with guard:
+                events.append(update)
+                last_arrival[:] = [time.monotonic()]
+
+        deadline = time.monotonic() + max(timeout, 0.0)
+        if not self.streaming.is_connected():
+            self.streaming.connect(timeout=max(deadline - time.monotonic(), 0.01))
+        sub = self.streaming._subscribe_trades_id(stock_id, _on_update)
+        started = time.monotonic()
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                with guard:
+                    last = last_arrival[0] if last_arrival else None
+                if last is None:
+                    if now - started >= _TAPE_FIRST_TRADE_WAIT:
+                        break  # nothing replayed: no trades yet today
+                elif now - last >= _TAPE_QUIET_SECONDS:
+                    break  # the replay of the day's trades has stopped
+                time.sleep(0.05)
+        finally:
+            try:
+                self.streaming.unsubscribe(sub)
+            except StreamingError as exc:
+                _log.debug("today_trades_unsubscribe_failed", error=type(exc).__name__)
+        with guard:
+            received = list(events)
+        return _trade_tape.timed_trades(received, datetime.now(UTC).date())
+
     def search_stocks(self, query: str) -> list[StockInfo]:
         """Search for stocks by ticker substring (local search over cache).
 
-        Searches the in-memory symbol cache — no API call. Fast and offline.
+        Searches the in-memory symbol cache of every configured market (see
+        :meth:`markets`) — no API call once the cache is loaded.
 
         Args:
             query: Search string matched against ticker symbols (case-insensitive).
 
         Returns:
-            List of :class:`~younit.models.market_data.StockInfo` matching the query.
+            List of :class:`~younit.models.market_data.StockInfo` matching the
+            query, with ``stock_id``, ``symbol``, ``market_id`` and ``market_name``.
         """
-        matches = self._symbols.search(query)
-        # Return lightweight StockInfo objects with just symbol and stock_id
-        return [StockInfo.model_validate({"stockId": sid, "symbol": sym}) for sym, sid in matches]
+        if not self._symbols.is_loaded:
+            self._load_symbols()
+        return [
+            StockInfo.model_validate(
+                {
+                    "stockId": sid,
+                    "symbol": sym,
+                    "marketId": mid,
+                    "market_name": MARKET_NAMES.get(mid),
+                }
+            )
+            for mid, sym, sid in self._symbols.search(query)
+        ]
 
     def market_status(self, market_id: int | None = None, timeout: float = 8.0) -> str:
         """Check whether the market is currently open or closed.
@@ -1358,7 +1998,8 @@ class Client:
         """Place an order with full explicit control.
 
         Implements the 3-call order placement flow:
-        1. Call buying_power to get profileId
+        1. Resolve the profileId (``profile_id`` override, session cache, the
+           embedded-trading balance endpoint, then buying power as a fallback)
         2. (Limit orders only) Call quote to validate price within allowed range
         3. POST /api/v1/orders/normal
 
@@ -1424,44 +2065,41 @@ class Client:
             APIError: HTTP error.
             httpx.TimeoutException: Timeout — check list_orders to verify if placed.
         """
+        expire = _check_order_inputs(qty, limit, expire)
+        if self._paper is not None:
+            return self._paper.place_order(
+                symbol, qty, operation, limit, expire, expire_date, confirm
+            )
         from younit.exceptions import InvalidOrder
 
-        if qty <= 0:
-            raise InvalidOrder(f"qty must be a positive integer, got {qty}")
         # Market orders (limit=None) auto-supply expire_date below regardless
         # of `expire`, so this validation only applies to limit orders.
         if expire == "gtd" and expire_date is None and limit is not None:
             raise InvalidOrder("expire_date is required when expire='gtd'")
 
-        stock_id = self._resolve(symbol)
+        market_id, stock_id = self._resolve(symbol)
 
-        # Step 1: Get profileId from buying_power
-        bp = _trading.get_buying_power(
-            self._http,
-            self._base_url,
-            self._default_headers,
-            token=self._token(),
-            stock_id=stock_id,
-            market_id=self._settings.default_market_id,
-        )
-        profile_id = bp.profile_id
+        # Step 1: profileId (override, cache, balance endpoint, then buying power).
+        # Only the profileId is needed here, not the buying power amount.
+        profile_id = self._get_profile_id(stock_id, strict=True)
         if profile_id is None:
             from younit.exceptions import InvalidOrder
 
             raise InvalidOrder(
-                f"Buying power response for {symbol!r} did not include a profileId. "
+                f"Could not resolve a profileId for {symbol!r}: neither the balance nor "
+                "the buying power answer included one. "
                 "The stock may not be available for trading on this profile."
             )
-        self._cached_profile_id = profile_id
 
-        # Step 2 (limit orders only): Validate price against allowed range
+        # Step 2 (limit orders only): Validate price against allowed range,
+        # using the ticker's own market (e.g. 18 for NILEX).
         if limit is not None:
             q = _market_data.get_stock_trading_info(
                 self._http,
                 self._base_url,
                 self._default_headers,
                 token=self._token(),
-                market_id=self._settings.default_market_id,
+                market_id=market_id,
                 stock_id=stock_id,
             )
             if q.min_price > 0 and limit < q.min_price:
@@ -1589,12 +2227,18 @@ class Client:
         # the same account. So calling it unconditionally here (rather than
         # only as a failure fallback) is cheap, unlike order_history() would
         # have been.
-        from younit.exceptions import APIError
+        # The order is already accepted here: nothing below may raise.
+        from younit.exceptions import EFGError
 
         try:
             orders = self.list_orders(profile_id=profile_id)
-        except APIError as exc:
-            _log.warning("order_confirmation_list_orders_failed", order_id=order_id, error=str(exc))
+        except (EFGError, httpx.HTTPError) as exc:
+            _log.warning(
+                "order_confirmation_list_orders_failed",
+                order_id=order_id,
+                error=type(exc).__name__,
+            )
+            stub.status_text = _CONFIRM_FAILED_STATUS
             return stub
 
         for row in orders:
@@ -1648,6 +2292,8 @@ class Client:
         """
         import httpx
 
+        if self._paper is not None:
+            return self._paper.list_orders(market_id)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -1735,6 +2381,8 @@ class Client:
             OrderRejected: If the cancellation is rejected.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.cancel_order(order_id)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -1791,6 +2439,9 @@ class Client:
             OrderRejected: If the amendment is rejected.
             APIError: On HTTP error.
         """
+        _check_order_inputs(qty, price, amend=True)
+        if self._paper is not None:
+            return self._paper.amend_order(order_id, qty=qty, price=price)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -1814,18 +2465,25 @@ class Client:
         )
 
     def get_order(self, order_id: int) -> Order:
-        """Get the current status of an order.
+        """Get an order's details (quantity, price, expiry).
+
+        The response has no order status: ``status`` is always None. It can
+        also fail for orders that are already closed (filled, cancelled or
+        expired). For an order's status use :meth:`list_orders` or the
+        ActiveOrders stream (``client.streaming.subscribe_orders``).
 
         Args:
             order_id: The numeric order identifier.
 
         Returns:
-            :class:`~younit.models.orders.Order`.
+            :class:`~younit.models.orders.Order` (without status).
 
         Raises:
             NotFound: If the order does not exist.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.get_order(order_id)
         return _orders.get_order(
             self._http,
             self._base_url,
@@ -1866,6 +2524,8 @@ class Client:
             InvalidOrder: If no profile_id could be resolved.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.order_history(market_id)
         if profile_id is None:
             profile_id = self.profile_id
         if profile_id is None:
@@ -2178,10 +2838,10 @@ class Client:
             APIError: On HTTP error.
             httpx.TimeoutException: Timeout — surfaces directly to the caller.
         """
+        expire = _check_order_inputs(qty, price, expire, price_required=True)
+        if self._paper is not None:
+            return self._paper.place_fund_order(fund_id, qty, operation, price)
         from younit.exceptions import InvalidOrder
-
-        if qty <= 0:
-            raise InvalidOrder(f"qty must be a positive integer, got {qty}")
 
         if profile_id is None:
             profile_id = self.profile_id
@@ -2253,6 +2913,9 @@ class Client:
             OrderRejected: If the amendment is rejected.
             APIError: On HTTP error.
         """
+        _check_order_inputs(qty, price, amend=True)
+        if self._paper is not None:
+            return self._paper.amend_fund_order(order_id)
         return _orders.amend_fund_order(
             self._http,
             self._base_url,
@@ -2285,6 +2948,8 @@ class Client:
             OrderRejected: If the cancellation is rejected.
             APIError: On HTTP error.
         """
+        if self._paper is not None:
+            return self._paper.cancel_order(order_id)
         return _orders.cancel_fund_order(
             self._http,
             self._base_url,

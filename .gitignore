@@ -106,3 +106,8 @@ dist/
 
 # Local promo/demo scripts
 /scripts/
+
+# Local signer executable for development (never committed)
+# Signer binaries: only the EFG-signed Windows signer is committed
+src/younit/_bin/*
+!src/younit/_bin/windows-amd64/

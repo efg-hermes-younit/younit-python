@@ -115,6 +115,7 @@ class TestFundOrderHistory:
         respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/1").mock(
             return_value=httpx.Response(200, json=[])
         )
+        respx_mock.get(f"{FAKE_BASE_URL}/api/stocks/market/18").respond(200, json=[])
         client = _make_client(respx_mock)
         with pytest.raises(InvalidOrder):
             client.fund_order_history()

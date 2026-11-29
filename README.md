@@ -21,6 +21,8 @@ This installs the `younit` Python package and the `younit-mcp` command.
 
 ### From source (examples and development)
 
+New to Git and Python? Follow the step-by-step [install guide](src/younit/guides/en/install.md) for Windows, Mac and Linux (an AI assistant can follow it for you).
+
 Requires [uv](https://github.com/astral-sh/uv) — it manages Python versions itself, so you don't need Python pre-installed.
 
 ```bash
@@ -46,6 +48,14 @@ uv sync
 | Run the `examples/mcp/ai_client/` AI-driven demos | `uv sync --extra dev --extra ai-demo` |
 
 > `uv sync --extra X` replaces your environment with exactly what's named — it does not add to what's already installed. Always combine extras you want in one command (as above), or you'll silently lose previously-installed ones.
+
+## Before you trade
+
+- Trading works on Windows computers with a TPM 2.0 chip; Linux and Mac support is coming. Market data works everywhere.
+- Your first order enrolls the computer, with one Windows administrator prompt.
+- API keys expire 7 days after you create them.
+- Keep one `Client` open in your program; do not create a `Client` inside a loop.
+- Guides: [all guides](src/younit/guides/en/README.md), including [install](src/younit/guides/en/install.md), [getting started](src/younit/guides/en/getting-started.md), [SDK overview](src/younit/guides/en/sdk-overview.md), [trading setup](src/younit/guides/en/trading-setup.md), [good practices](src/younit/guides/en/good-practices.md), [rate limits](src/younit/guides/en/rate-limits.md), [Younit Fair Trading Guide](src/younit/guides/en/fair-trading.md), [paper trading](src/younit/guides/en/paper-trading.md).
 
 ## Credentials
 
@@ -114,8 +124,6 @@ uv run pytest tests/unit/
 uv run ruff check src tests
 uv run mypy src
 ```
-
-`tests/live/` contains real-money live-trading tests, gated separately — see [tests/live/README.md](https://github.com/efg-hermes-younit/younit-python/blob/master/tests/live/README.md). Not part of the standard workflow above.
 
 ## Security
 

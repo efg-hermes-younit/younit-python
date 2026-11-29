@@ -36,9 +36,8 @@ class Subscription:
         _ls_subscription: Internal Lightstreamer subscription object. Do not
             use directly unless you need raw Lightstreamer control. May also
             be a ``list[Subscription]`` for composite handles that aggregate
-            several underlying subscriptions (e.g.
-            :meth:`~younit.client.Client.stream_top_movers`) —
-            ``StreamingClient.unsubscribe`` tears down each one in turn.
+            several underlying subscriptions; ``StreamingClient.unsubscribe``
+            tears down each one in turn.
     """
 
     stream_type: str
@@ -58,17 +57,25 @@ class SymbolUpdate:
 
     Fields are populated from the Lightstreamer update.  Any field that was
     not included in the update will be ``None`` (Lightstreamer only sends
-    changed fields after the initial snapshot).
+    changed fields after the initial snapshot). :meth:`StreamingClient.subscribe_quote`
+    fills an empty ``symbol``, ``stock_id`` and ``name`` from the subscription.
 
     Attributes:
         stock_id: Internal stock identifier.
         symbol: EGX ticker symbol.
         name: Company name.
         last: Last traded price in EGP.
-        open: Opening price in EGP.
-        close: Previous close price in EGP.
+        open: ``m_OpenPrice``. On this feed it equals the previous close, not
+            the first trade of the day. For today's real open, use the trade
+            tape (``subscribe_trades``).
+        previous_close: Previous session's closing price in EGP
+            (``m_ReferencePrice``, or ``m_adjustedYestClose`` when that is empty).
+        session_close: ``m_ClosePrice``: today's closing price as calculated by
+            the exchange so far. Not the previous close.
         high: Intraday high in EGP.
         low: Intraday low in EGP.
+        min_price: Lowest allowed order price today in EGP (``m_MinPrice``).
+        max_price: Highest allowed order price today in EGP (``m_MaxPrice``).
         bid: Best bid price in EGP.
         bid_volume: Best bid volume (shares).
         ask: Best ask price in EGP.
@@ -78,7 +85,7 @@ class SymbolUpdate:
         trades_count: Number of executed trades today.
         change: Price change from previous close in EGP.
         change_pct: Price change as a percentage.
-        reference_price: Reference (base) price in EGP.
+        reference_price: Reference (base) price in EGP (``m_ReferencePrice``).
         week52_high: 52-week high price in EGP.
         week52_low: 52-week low price in EGP.
         market_cap: Market capitalisation in EGP.
@@ -95,16 +102,19 @@ class SymbolUpdate:
         "bid_volume",
         "change",
         "change_pct",
-        "close",
         "high",
         "last",
         "last_updated",
         "low",
         "market_cap",
+        "max_price",
+        "min_price",
         "name",
         "open",
+        "previous_close",
         "raw",
         "reference_price",
+        "session_close",
         "status",
         "status_id",
         "stock_id",
@@ -119,13 +129,18 @@ class SymbolUpdate:
     def __init__(self, raw: dict[str, str | None]) -> None:
         self.raw = raw
         self.stock_id: int | None = _int(raw.get("m_SymbolID"))
-        self.symbol: str | None = raw.get("m_ShortName")
-        self.name: str | None = raw.get("m_StockName")
+        self.symbol: str | None = raw.get("m_ShortName") or None
+        self.name: str | None = raw.get("m_StockName") or None
         self.last: float | None = _float(raw.get("m_LastTradePrice"))
         self.open: float | None = _float(raw.get("m_OpenPrice"))
-        self.close: float | None = _float(raw.get("m_ClosePrice"))
+        self.session_close: float | None = _float(raw.get("m_ClosePrice"))
+        self.previous_close: float | None = _float(raw.get("m_ReferencePrice"))
+        if self.previous_close is None:
+            self.previous_close = _float(raw.get("m_adjustedYestClose"))
         self.high: float | None = _float(raw.get("m_DailyHighPrice"))
         self.low: float | None = _float(raw.get("m_DailyLowPrice"))
+        self.min_price: float | None = _float(raw.get("m_MinPrice"))
+        self.max_price: float | None = _float(raw.get("m_MaxPrice"))
         self.bid: float | None = _float(raw.get("m_BidPrice"))
         self.bid_volume: int | None = _int(raw.get("m_BidVol"))
         self.ask: float | None = _float(raw.get("m_AskPrice"))
@@ -150,13 +165,13 @@ class SymbolUpdate:
 
 
 # ---------------------------------------------------------------------------
-# stream_top_movers() ranked-entry model
+# get_top_movers() ranked-entry model
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class TopMover:
-    """A single ranked entry in a :meth:`~younit.client.Client.stream_top_movers` update.
+    """A single ranked entry returned by :meth:`~younit.client.Client.get_top_movers`.
 
     Built client-side from the latest :class:`SymbolUpdate` seen for a watched
     symbol — not a distinct API response shape.
@@ -324,11 +339,14 @@ class TradeUpdate:
         ticket_number: Exchange trade ticket number.
         price: Executed trade price in EGP.
         volume: Number of shares in this trade.
-        last_updated: Timestamp string.
+        last_updated: Trade time as an ``"HHMMSS"`` time string in UTC, no date.
         change_from_close: Price change vs previous close in EGP.
         change_pct_from_close: Percentage change vs previous close.
         transaction_type: Buy/sell side indicator.
         raw: Full raw field dict.
+
+    On subscribe, the server first sends the day's earlier trades (not in time
+    order), then live trades. Sort by ``last_updated`` and ``ticket_number``.
     """
 
     __slots__ = (

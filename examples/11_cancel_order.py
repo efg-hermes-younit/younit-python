@@ -28,8 +28,9 @@ with Client() as client:
     # so it stays open rather than filling immediately, giving us
     # something to cancel.
     # ------------------------------------------------------------------
-    quote = client.quote(SYMBOL)
-    limit_price = round(quote.last * 0.95, 1)
+    price = client.live_price(SYMBOL)
+    print(f"Live price: {price.last:.2f} EGP (source: {price.source})")
+    limit_price = round(price.last * 0.95, 1)
 
     print(f"Placing LIMIT BUY: {QUANTITY} x {SYMBOL} @ {limit_price:.2f} EGP (to cancel next)")
 

@@ -34,6 +34,7 @@ dependencies = [
     # See https://py.sdk.modelcontextprotocol.io/v2/migration/ for the migration guide when that work happens.
     "mcp>=1.0,<2",
     "lightstreamer-client-lib>=2.0",
+    "filelock>=3.12",
     "tzdata; sys_platform == 'win32'",
 ]
 
@@ -58,6 +59,7 @@ ai-demo = [
 
 [project.scripts]
 younit-mcp = "younit.mcp_server.server:main"
+younit-paper = "younit.paper.engine:main"
 
 [project.urls]
 Homepage = "https://github.com/efg-hermes-younit/younit-python"
@@ -70,6 +72,16 @@ path = "src/younit/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/younit"]
+
+# The signer binaries are git-ignored, which hatchling skips by default.
+# Artifacts are included anyway, in both the sdist and the wheel.
+[tool.hatch.build]
+artifacts = [
+    "src/younit/_bin/windows-amd64/younit-signer.exe",
+    "src/younit/_bin/linux-amd64/younit-signer",
+    "src/younit/_bin/linux-arm64/younit-signer",
+    "src/younit/_bin/macos-arm64/Younit Signer.app/**",
+]
 
 # ---------------------------------------------------------------------------
 # Ruff — linter + formatter

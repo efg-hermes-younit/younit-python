@@ -30,7 +30,7 @@ import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from younit.config import _STREAMING_URL
+from younit._environment import PRODUCTION
 from younit.exceptions import ConnectionFailed, StreamingError, SubscriptionFailed
 from younit.logging import get_logger
 from younit.models.streaming import (
@@ -51,6 +51,7 @@ from younit.streaming.parsers import (
 
 if TYPE_CHECKING:
     from younit.config import Settings
+    from younit.paper.broker import PaperBroker
 
 _log = get_logger(__name__)
 
@@ -78,6 +79,10 @@ class StreamingClient:
         settings: The SDK :class:`~younit.config.Settings` instance.
         token_getter: Callable that returns the current valid client token.
         symbol_resolver: Callable that maps a ticker string to a stock ID.
+        name_lookup: Optional callable that maps a ticker to its company name
+            from the symbol cache (None if unknown); fills ``SymbolUpdate.name``
+            when the stream leaves it empty.
+        streaming_url: Lightstreamer server URL. Defaults to production.
 
     Example::
 
@@ -95,23 +100,29 @@ class StreamingClient:
         token_getter: Callable[[], str],
         symbol_resolver: Callable[[str], int],
         profile_id_getter: Callable[[], int | None] | None = None,
+        streaming_url: str = PRODUCTION.streaming_url,
+        name_lookup: Callable[[str], str | None] | None = None,
     ) -> None:
         self._settings = settings
         self._token_getter = token_getter
         self._symbol_resolver = symbol_resolver
         self._profile_id_getter = profile_id_getter
+        self._streaming_url = streaming_url
+        self._name_lookup = name_lookup
 
         self._ls_client: Any = None  # LightstreamerClient, imported lazily
         self._lock = threading.RLock()  # RLock: token_getter re-enters during _do_connect
         self._connected = False
         self._connect_event = threading.Event()
         self._active_subs: list[Subscription] = []
+        # Set by Client in paper mode: order updates come from the paper broker.
+        self._paper_orders: PaperBroker | None = None
 
     # ------------------------------------------------------------------
     # Connection management
     # ------------------------------------------------------------------
 
-    def connect(self) -> None:
+    def connect(self, timeout: float | None = None) -> None:
         """Connect to the Lightstreamer server.
 
         Blocks until the connection is established or raises
@@ -121,20 +132,24 @@ class StreamingClient:
         You only need to call it explicitly if you want to pre-warm the
         connection before subscribing.
 
+        Args:
+            timeout: Seconds to wait; defaults to ``_CONNECT_TIMEOUT`` (30 s).
+
         Raises:
             ConnectionFailed: If the connection cannot be established within
-                ``_CONNECT_TIMEOUT`` seconds.
+                the timeout.
         """
+        wait = _CONNECT_TIMEOUT if timeout is None else timeout
         with self._lock:
             if self._connected:
                 return
             self._connect_event.clear()
             self._do_connect()
 
-        if not self._connect_event.wait(timeout=_CONNECT_TIMEOUT):
+        if not self._connect_event.wait(timeout=wait):
             raise ConnectionFailed(
-                f"Lightstreamer connection timed out after {_CONNECT_TIMEOUT}s. "
-                f"Check network connectivity to {_STREAMING_URL}.",
+                f"Lightstreamer connection timed out after {wait}s. "
+                f"Check network connectivity to {self._streaming_url}.",
                 status="TIMEOUT",
             )
 
@@ -212,14 +227,39 @@ class StreamingClient:
             )
         """
         stock_id = self._symbol_resolver(symbol)
-        item = f"sy{stock_id}"
+        return self._subscribe_symbol(stock_id, symbol.strip().upper(), on_update, on_error)
+
+    def _subscribe_symbol(
+        self,
+        stock_id: int,
+        symbol: str,
+        on_update: Callable[[SymbolUpdate], None],
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> Subscription:
+        """SymbolStatistics subscription by stock ID.
+
+        Updates that leave ``symbol``, ``stock_id`` or ``name`` empty get them
+        from the subscription. The name comes from an earlier update on it, or
+        else from the symbol cache (``name_lookup``).
+        """
+        cached = self._name_lookup(symbol) if self._name_lookup is not None else None
+        names: list[str] = [cached] if cached else []
 
         def _callback(raw: dict[str, str | None]) -> None:
-            on_update(SymbolUpdate(raw))
+            update = SymbolUpdate(raw)
+            if update.stock_id is None:
+                update.stock_id = stock_id
+            if not update.symbol:
+                update.symbol = symbol
+            if update.name:
+                names[:] = [update.name]
+            elif names:
+                update.name = names[0]
+            on_update(update)
 
         return self.subscribe_raw(
             mode=_MODE_MERGE,
-            item=item,
+            item=f"sy{stock_id}",
             fields=SYMBOL_FIELDS,
             on_update=_callback,
             on_error=on_error,
@@ -310,14 +350,22 @@ class StreamingClient:
             :class:`~younit.models.streaming.Subscription` handle.
         """
         stock_id = self._symbol_resolver(symbol)
-        item = f"ts{stock_id}"
+        return self._subscribe_trades_id(stock_id, on_update, on_error)
+
+    def _subscribe_trades_id(
+        self,
+        stock_id: int,
+        on_update: Callable[[TradeUpdate], None],
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> Subscription:
+        """SecurityTrades subscription by stock ID."""
 
         def _callback(raw: dict[str, str | None]) -> None:
             on_update(TradeUpdate(raw))
 
         return self.subscribe_raw(
             mode=_MODE_COMMAND,
-            item=item,
+            item=f"ts{stock_id}",
             fields=TRADE_FIELDS,
             on_update=_callback,
             on_error=on_error,
@@ -358,6 +406,8 @@ class StreamingClient:
                 )
             )
         """
+        if self._paper_orders is not None:
+            return self._paper_orders.subscribe(on_update, on_error)
         account_id = client_account_id
         if account_id is None and self._profile_id_getter is not None:
             pid = self._profile_id_getter()
@@ -386,13 +436,14 @@ class StreamingClient:
         Args:
             subscription: The :class:`~younit.models.streaming.Subscription`
                 returned by a ``subscribe_*`` call. Also accepts a composite
-                handle whose ``_ls_subscription`` is a ``list[Subscription]``
-                (e.g. from :meth:`~younit.client.Client.stream_top_movers`) —
-                each underlying per-symbol subscription is unsubscribed in turn.
+                handle whose ``_ls_subscription`` is a ``list[Subscription]``;
+                each underlying subscription is unsubscribed in turn.
 
         Raises:
             StreamingError: If the unsubscription fails.
         """
+        if self._paper_orders is not None and self._paper_orders.unsubscribe(subscription):
+            return
         if isinstance(subscription._ls_subscription, list):
             for child in subscription._ls_subscription:
                 self.unsubscribe(child)
@@ -502,7 +553,7 @@ class StreamingClient:
 
         token = self._token_getter()
         ls_client = LightstreamerClient(
-            _STREAMING_URL,
+            self._streaming_url,
             self._settings.streaming_adapter,
         )
         ls_client.connectionDetails.setUser(self._settings.trading_id)
@@ -513,7 +564,7 @@ class StreamingClient:
 
         _log.info(
             "streaming_connecting",
-            url=_STREAMING_URL,
+            url=self._streaming_url,
             adapter=self._settings.streaming_adapter,
         )
         ls_client.connect()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator
 
@@ -35,6 +36,33 @@ def test_client_startup_logs_only_to_stderr(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "fetching_token" in captured.err
+
+
+@pytest.mark.parametrize(("simulation", "mode"), [(True, "simulation"), (False, "real")])
+def test_client_logs_mode_once_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    simulation: bool,
+    mode: str,
+) -> None:
+    monkeypatch.setenv("EFG_LOG_LEVEL", "INFO")
+    monkeypatch.setenv("EFG_DEBUG", "false")
+
+    Client(
+        trading_id=conf.FAKE_TRADING_ID,
+        api_key=conf.FAKE_API_KEY,
+        simulation=simulation,
+        lazy_auth=True,
+        lazy_symbols=True,
+    ).close()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    events = [json.loads(line) for line in captured.err.splitlines() if line.startswith("{")]
+    mode_events = [e for e in events if e.get("event") == "client_mode"]
+    assert len(mode_events) == 1
+    assert mode_events[0]["mode"] == mode
+    assert mode_events[0]["level"] == "info"
 
 
 def test_stdlib_and_structlog_records_go_to_stderr(

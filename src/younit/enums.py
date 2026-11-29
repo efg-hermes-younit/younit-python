@@ -118,6 +118,14 @@ SECURITY_CLASS_NAMES: dict[int, str] = {
     35: "Tbills",
 }
 
+# Short market names by marketId, confirmed on production 2026-11-15
+# (market 18 is the Nile Stock Exchange). Used for ``market_name`` on Quote
+# and StockInfo; a marketId missing here gives ``market_name=None``.
+MARKET_NAMES: dict[int, str] = {
+    1: "EGX",
+    18: "NILEX",
+}
+
 
 class OrderVia(IntEnum):
     """Order submission channel (_Ordervia in OpenAPI spec).

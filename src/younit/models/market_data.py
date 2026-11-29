@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -24,7 +25,9 @@ class Quote(BaseModel):
         max_price: Maximum allowed order price in EGP (upper price limit).
         is_intraday: True if this stock supports intraday (T+0) trading.
         is_tplus1: True if this stock settles on T+1.
-        market_id: Market identifier (1 = EGX).
+        market_id: Market identifier (1 = EGX, 18 = NILEX).
+        market_name: Short market name from :data:`~younit.enums.MARKET_NAMES`
+            (``"EGX"``, ``"NILEX"``), or None for a market not in that table.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -38,6 +41,44 @@ class Quote(BaseModel):
     is_intraday: bool = Field(default=False, alias="isIntraday")
     is_tplus1: bool = Field(default=False, alias="isTPlus1")
     market_id: int | None = Field(default=None, alias="marketId")
+    market_name: str | None = Field(default=None)
+
+
+class LivePrice(BaseModel):
+    """The current price of a stock, from :meth:`~younit.client.Client.live_price`.
+
+    Taken from the first update of a one-off streaming quote subscription. If
+    no update arrives in time, it comes from the REST quote instead
+    (``source="rest"``), which can be the previous close during market hours.
+
+    Attributes:
+        symbol: Ticker symbol.
+        name: Company name, if known.
+        stock_id: Internal stock identifier.
+        market_id: Market identifier (1 = EGX, 18 = NILEX).
+        last: Last traded price in EGP (the previous close if there has been no
+            trade yet today).
+        bid: Best bid price in EGP, or None (always None from REST).
+        ask: Best ask price in EGP, or None (always None from REST).
+        min_price: Lowest allowed order price today in EGP (0.0 if unknown).
+        max_price: Highest allowed order price today in EGP (0.0 if unknown).
+        previous_close: Previous session's closing price in EGP, or None
+            (always None from REST).
+        source: ``"stream"`` (live) or ``"rest"`` (fallback, may be the
+            previous close).
+    """
+
+    symbol: str
+    name: str | None = None
+    stock_id: int | None = None
+    market_id: int | None = None
+    last: float = 0.0
+    bid: float | None = None
+    ask: float | None = None
+    min_price: float = 0.0
+    max_price: float = 0.0
+    previous_close: float | None = None
+    source: Literal["stream", "rest"]
 
 
 class StockInfo(BaseModel):
@@ -49,7 +90,10 @@ class StockInfo(BaseModel):
         stock_id: Internal stock identifier.
         symbol: EGX ticker symbol (e.g. ``"COMI"``).
         name: Company full name.
-        market_id: Market identifier (1 = EGX).
+        market_id: Market identifier (1 = EGX, 18 = NILEX).
+        market_name: Short market name from :data:`~younit.enums.MARKET_NAMES`
+            (``"EGX"``, ``"NILEX"``), or None for a market not in that table.
+            Filled by :meth:`Client.list_stocks` and :meth:`Client.search_stocks`.
         last: Last traded price in EGP.
         is_intraday: True if this stock supports intraday trading.
         is_tplus1: True if this stock settles T+1.
@@ -88,6 +132,7 @@ class StockInfo(BaseModel):
     short_name: str | None = Field(default=None, alias="shortName")
     reuters_code: str | None = Field(default=None, alias="reuterCode")
     market_id: int | None = Field(default=None, alias="marketId")
+    market_name: str | None = Field(default=None)
     currency: str | None = Field(default=None, alias="currencyShortName")
     is_auction: bool = Field(default=False, alias="isAuctionStock")
     last: float = Field(default=0.0, alias="price")

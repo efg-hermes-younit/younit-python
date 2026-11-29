@@ -8,6 +8,7 @@ Example::
     # From environment (e.g. in a .env file or shell):
     # TRADING_ID=your-trading-id
     # API_KEY=your-api-key
+    # EFG_SIMULATION=false
 
     from younit.config import Settings
 
@@ -25,14 +26,17 @@ from __future__ import annotations
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from younit.exceptions import ConfigError
-
 # Confirmed production hosts. Hardcoded intentionally — no longer configurable
 # via env var or public constructor argument. For internal/staging use only,
 # Client accepts an undocumented `_base_url_override` constructor kwarg.
 _BASE_URL = "https://tradingapis.efghermesone.com"
 _TOKEN_URL = f"{_BASE_URL}/api/public-keys/token"
 _STREAMING_URL = "https://iengine138.hermesonline.com/"
+
+SIMULATION_AND_PAPER_MESSAGE = (
+    "EFG_SIMULATION and EFG_PAPER_TRADING cannot both be true. Use paper trading to "
+    "practise strategies, or simulation to test the order path, not both."
+)
 
 
 class Settings(BaseSettings):
@@ -72,19 +76,14 @@ class Settings(BaseSettings):
     simulation: bool = Field(
         default=False,
         description=(
-            "Temporarily disabled in this version while simulation mode is being "
-            "verified: any true value raises ConfigError."
+            "When True, sends X-Server-Select: simulation on all requests. "
+            "Set EFG_SIMULATION=true. "
+            "Streaming is not affected: it always connects to the production streaming host."
         ),
     )
     company_code: str = Field(
         default="003",
-        description=(
-            "Sets the x-company-code header on all requests. "
-            "Valid values: '003', '009'. "
-            # DEFERRED: semantics of 003 vs 009 are undocumented; blocked on
-            # backend team confirmation.
-            "Set EFG_COMPANY_CODE."
-        ),
+        description=("Sets the x-company-code header on all requests. Set EFG_COMPANY_CODE."),
     )
     accept_language: str = Field(
         default="en",
@@ -92,7 +91,7 @@ class Settings(BaseSettings):
     )
     api_version: str = Field(
         default="1.0",
-        description="Sets x-api-version header. Set younit_VERSION.",
+        description="Sets x-api-version header. Set EFG_API_VERSION.",
     )
 
     # --- HTTP ---
@@ -118,14 +117,22 @@ class Settings(BaseSettings):
 
     # --- Market defaults ---
 
-    # 1 = EGX (Egypt Stock Exchange), the only market currently supported.
-    # market_id parameters exist on SDK methods for future multi-market support.
+    # 1 = EGX (Egypt Stock Exchange). Methods that take market_id default to it.
     default_market_id: int = Field(
         default=1,
         description=(
             "Default market identifier. 1 = EGX (Egypt Stock Exchange). Set EFG_DEFAULT_MARKET_ID."
         ),
         gt=0,
+    )
+    # Markets whose tickers are resolved by symbol (quote("HBCO"), buy("COMI"), ...).
+    # default_market_id is always loaded first, even if not listed here.
+    symbol_market_ids: tuple[int, ...] = Field(
+        default=(1, 18),
+        description=(
+            "Markets loaded into the symbol cache. 1 = EGX, 18 = NILEX. "
+            "Set EFG_SYMBOL_MARKET_IDS as a JSON list, e.g. [1, 18]."
+        ),
     )
 
     # --- Streaming ---
@@ -139,6 +146,22 @@ class Settings(BaseSettings):
         description=(
             "Lightstreamer adapter for the ActiveOrders stream. Set EFG_STREAMING_ADAPTER_TRADING."
         ),
+    )
+
+    # --- Paper trading ---
+
+    paper_trading: bool = Field(
+        default=False,
+        description=(
+            "When True, orders and account data are simulated locally with a paper "
+            "account; market data stays live and no order is ever sent. "
+            "Set EFG_PAPER_TRADING=true."
+        ),
+    )
+    paper_cash: float = Field(
+        default=500_000.0,
+        gt=0,
+        description="Starting cash in EGP for a new paper account. Set EFG_PAPER_CASH.",
     )
 
     @field_validator("trading_id", "api_key", mode="before")
@@ -158,15 +181,19 @@ class Settings(BaseSettings):
             raise ValueError(f"accept_language must be 'en' or 'ar', got {v!r}")
         return v
 
+    @field_validator("symbol_market_ids")
+    @classmethod
+    def validate_symbol_market_ids(cls, v: tuple[int, ...]) -> tuple[int, ...]:
+        """Require at least one positive market id; drop duplicates, keep order."""
+        if not v or any(mid <= 0 for mid in v):
+            raise ValueError("symbol_market_ids must be a non-empty list of positive integers")
+        return tuple(dict.fromkeys(v))
+
     @model_validator(mode="after")
-    def reject_simulation(self) -> Settings:
-        """Fail loudly: simulation mode is temporarily disabled pending verification."""
-        if self.simulation:
-            raise ConfigError(
-                "EFG_SIMULATION is temporarily disabled in this version while "
-                "simulation mode is being verified. "
-                "Remove EFG_SIMULATION to continue."
-            )
+    def validate_test_modes(self) -> Settings:
+        """Refuse simulation and paper trading together (environment or constructor)."""
+        if self.simulation and self.paper_trading:
+            raise ValueError(SIMULATION_AND_PAPER_MESSAGE)
         return self
 
     @property

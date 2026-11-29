@@ -608,6 +608,74 @@ class TestUpdateModels:
         assert u.last is None
         assert u.volume is None
 
+    def test_symbol_update_previous_close_and_session_close(self):
+        u = SymbolUpdate(
+            {
+                "m_ReferencePrice": "5.08",
+                "m_adjustedYestClose": "5.00",
+                "m_ClosePrice": "5.29",
+                "m_OpenPrice": "5.08",
+                "m_MinPrice": "4.58",
+                "m_MaxPrice": "5.58",
+            }
+        )
+        assert (u.previous_close, u.session_close, u.open) == (5.08, 5.29, 5.08)
+        assert (u.min_price, u.max_price) == (4.58, 5.58)
+        assert not hasattr(u, "close")
+
+    def test_symbol_update_previous_close_falls_back_to_adjusted_yesterday_close(self):
+        raw = {"m_ReferencePrice": "", "m_adjustedYestClose": "5.0"}
+        assert SymbolUpdate(raw).previous_close == 5.0
+
+    def test_subscribe_quote_fills_symbol_name_and_stock_id_from_the_subscription(
+        self, streaming_client
+    ):
+        captured: dict[str, Any] = {}
+
+        def fake_subscribe_raw(**kwargs: Any) -> Subscription:
+            captured.update(kwargs)
+            return Subscription(
+                stream_type="SymbolStatistics", item=kwargs["item"], on_update=print
+            )
+
+        streaming_client.subscribe_raw = fake_subscribe_raw
+        received: list[SymbolUpdate] = []
+        streaming_client.subscribe_quote("comi", on_update=received.append)
+        assert captured["item"] == "sy9999"
+
+        captured["on_update"]({"m_StockName": "CIB", "m_LastTradePrice": "80"})
+        captured["on_update"]({"m_ShortName": "", "m_StockName": "", "m_LastTradePrice": "81"})
+        assert [(u.symbol, u.stock_id, u.name, u.last) for u in received] == [
+            ("COMI", 9999, "CIB", 80.0),
+            ("COMI", 9999, "CIB", 81.0),
+        ]
+
+    def test_subscribe_quote_fills_the_name_from_the_symbol_cache(
+        self, settings, token_getter, symbol_resolver
+    ):
+        client = StreamingClient(
+            settings=settings,
+            token_getter=token_getter,
+            symbol_resolver=symbol_resolver,
+            name_lookup=lambda sym: "Commercial International Bank" if sym == "COMI" else None,
+        )
+        captured: dict[str, Any] = {}
+
+        def fake_subscribe_raw(**kwargs: Any) -> Subscription:
+            captured.update(kwargs)
+            return Subscription(
+                stream_type="SymbolStatistics", item=kwargs["item"], on_update=print
+            )
+
+        client.subscribe_raw = fake_subscribe_raw
+        received: list[SymbolUpdate] = []
+        client.subscribe_quote("comi", on_update=received.append)
+
+        captured["on_update"]({"m_StockName": "", "m_LastTradePrice": "80"})
+        captured["on_update"]({"m_StockName": "CIB", "m_LastTradePrice": "81"})
+        captured["on_update"]({"m_LastTradePrice": "82"})
+        assert [u.name for u in received] == ["Commercial International Bank", "CIB", "CIB"]
+
     def test_index_update_parses_typo_field(self):
         """The API has a typo: m_PrecentChange (not m_PercentChange)."""
         u = IndexUpdate({"m_PrecentChange": "1.23"})

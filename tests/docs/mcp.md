@@ -6,8 +6,10 @@ EFG ONE trading capabilities to Claude and other MCP clients.
 ## Installation
 
 ```bash
-pip install younit
-younit-mcp --help
+git clone https://github.com/efg-hermes-younit/younit-python.git
+cd younit-python
+uv sync
+uv run younit-mcp --help
 ```
 
 ## Authentication
@@ -81,6 +83,7 @@ server's working directory (environment variables take precedence) — never in 
 | `stock_info` | Detailed trading info for a stock (same data as `quote`) |
 | `list_stocks` | Full list of all EGX-listed stocks (includes same-day/T0 eligibility classification) |
 | `historical_prices` | OHLCV candle data (Day / Week / Month / Year) |
+| `today_candles` | Today's intraday candles, real open, volume and trade count from the trade tape |
 | `streaming_quote` | Live price snapshot via the Lightstreamer feed |
 | `streaming_orders` | Live order status snapshot via the ActiveOrders stream |
 | `get_safety_settings` | The server's effective safety settings: `read_only`, `max_order_value_egp`, `max_daily_orders`, `orders_sent_today` (no credentials) |

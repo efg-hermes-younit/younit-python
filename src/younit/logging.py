@@ -31,6 +31,10 @@ _REDACTED_KEYS = frozenset(
         "password",
         "Authorization",
         "authorization",
+        "activation",
+        "activation_secret",
+        "X-Activation",
+        "x-activation",
     }
 )
 

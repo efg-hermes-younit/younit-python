@@ -20,11 +20,27 @@ Hierarchy::
     │   ├── InsufficientFunds
     │   └── InvalidOrder
     ├── InvalidSymbol
-    └── ConfigError
+    │   └── AmbiguousSymbol      # listed in several markets; pass market_id
+    ├── ConfigError
+    └── DeviceBindingError
+        ├── SignerUnavailable
+        ├── NoSecurityChip         # signer exit 3
+        ├── SignerPermissionError  # signer exit 4
+        ├── DeviceNotRegistered    # signer exit 5
+        ├── ElevationDeclined
+        ├── SignerError            # any other signer failure
+        ├── DeviceNotEnrolled      # no local enrollment for trading
+        ├── EnrollmentRateLimited  # too_many_enrollments
+        ├── EnrollmentExpired      # enrollment_expired
+        ├── EnrollmentError        # activation_failed, attestation_rejected; also
+        │                          # enrollment_expired on the first signed order
+        ├── DeviceRejected         # device refused for this account
+        └── TradingAuthError       # signed request or trading token refused
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -141,25 +157,185 @@ class InvalidOrder(OrderError):  # noqa: N818
 
 
 class InvalidSymbol(EFGError):  # noqa: N818
-    """The ticker symbol is not found in the symbol map for this market.
+    """The ticker symbol is not found in the symbol map for the searched markets.
 
     Attributes:
         symbol: The ticker string that was not found.
-        market_id: The market that was searched.
+        market_id: The first market that was searched (kept for compatibility).
+        market_ids: Every market that was searched.
+        failed_markets: Markets that failed to load, mapped to the error text.
     """
 
-    def __init__(self, symbol: str, market_id: int = 1) -> None:
-        super().__init__(
-            f"Symbol {symbol!r} not found in market {market_id}. "
-            "Call client.refresh_symbols() to rebuild the cache, "
-            "or verify the ticker is listed on EGX."
+    def __init__(
+        self,
+        symbol: str,
+        market_id: int = 1,
+        *,
+        market_ids: Sequence[int] | None = None,
+        failed_markets: Mapping[int, str] | None = None,
+    ) -> None:
+        searched = tuple(market_ids) if market_ids else (market_id,)
+        failed = dict(failed_markets or {})
+        noun = "market" if len(searched) == 1 else "markets"
+        message = f"Symbol {symbol!r} not found in {noun} {_market_list(searched)}."
+        if failed:
+            message += (
+                f" Market {_market_list(tuple(failed))} failed to load "
+                f"({'; '.join(failed.values())}); "
+                "call client.refresh_symbols() to retry it."
+            )
+        else:
+            message += (
+                " Call client.refresh_symbols() to rebuild the cache, "
+                "or verify the ticker is listed."
+            )
+        super().__init__(message)
+        self.symbol = symbol
+        self.market_id = searched[0]
+        self.market_ids = searched
+        self.failed_markets = failed
+
+
+class AmbiguousSymbol(InvalidSymbol):
+    """The ticker symbol is listed in more than one market; pass ``market_id``.
+
+    Subclass of :class:`InvalidSymbol`, so existing ``except InvalidSymbol``
+    handlers still catch it.
+
+    Attributes:
+        symbol: The ticker string.
+        market_ids: The markets the symbol is listed in.
+    """
+
+    def __init__(self, symbol: str, market_ids: Sequence[int]) -> None:
+        found = tuple(market_ids)
+        EFGError.__init__(
+            self,
+            f"Symbol {symbol!r} is listed in markets {_market_list(found)}; "
+            "pass market_id= to choose one.",
         )
         self.symbol = symbol
-        self.market_id = market_id
+        self.market_id = found[0]
+        self.market_ids = found
+        self.failed_markets = {}
+
+
+def _market_list(market_ids: Sequence[int]) -> str:
+    from younit.enums import MARKET_NAMES
+
+    return ", ".join(
+        f"{mid} ({MARKET_NAMES[mid]})" if mid in MARKET_NAMES else str(mid) for mid in market_ids
+    )
 
 
 class ConfigError(EFGError):
     """Required configuration is missing or invalid."""
+
+
+# ---------------------------------------------------------------------------
+# Device binding errors (younit-signer)
+# ---------------------------------------------------------------------------
+
+
+class DeviceBindingError(EFGError):
+    """Base class for device binding failures reported by or about the signer.
+
+    Attributes:
+        code: The signer's error code, if it reported one.
+        exit_code: The signer's exit code, if it ran.
+    """
+
+    def __init__(
+        self, message: str, *, code: str | None = None, exit_code: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+
+
+class SignerUnavailable(DeviceBindingError):  # noqa: N818
+    """The signer executable is missing, or this platform is not supported yet."""
+
+
+class NoSecurityChip(DeviceBindingError):  # noqa: N818
+    """No TPM security chip was found on this device (signer exit 3)."""
+
+
+class SignerPermissionError(DeviceBindingError):
+    """No permission to use the security chip (signer exit 4)."""
+
+
+class DeviceNotRegistered(DeviceBindingError):  # noqa: N818
+    """This device has no signing key yet (signer exit 5)."""
+
+
+class ElevationDeclined(DeviceBindingError):  # noqa: N818
+    """The user declined the Windows administrator prompt."""
+
+
+class SignerError(DeviceBindingError):
+    """Any other signer failure: internal error, bad output or timeout."""
+
+
+class DeviceNotEnrolled(DeviceBindingError):  # noqa: N818
+    """This computer is not enrolled for trading yet.
+
+    Attributes:
+        status_code: The HTTP status, when the server refused an order.
+        response_body: The raw response body, when the server refused an order.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        exit_code: int | None = None,
+        status_code: int | None = None,
+        response_body: str = "",
+    ) -> None:
+        super().__init__(message, code=code, exit_code=exit_code)
+        self.status_code = status_code
+        self.response_body = response_body
+
+
+class EnrollmentRateLimited(DeviceBindingError):  # noqa: N818
+    """Too many enrollment attempts in the last hour.
+
+    Attributes:
+        retry_after: Seconds until the next attempt is allowed, if known.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        exit_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, code=code, exit_code=exit_code)
+        self.retry_after = retry_after
+
+
+class EnrollmentExpired(DeviceBindingError):  # noqa: N818
+    """The enrollment in progress expired or is unknown to the server."""
+
+
+class EnrollmentError(DeviceBindingError):
+    """The server refused the chip proof or the chip's answer.
+
+    Also raised when the first signed order request is refused with
+    ``activation_failed`` or ``enrollment_expired``; enroll this computer again.
+    """
+
+
+class DeviceRejected(DeviceBindingError):  # noqa: N818
+    """The server refuses this computer for this account."""
+
+
+class TradingAuthError(DeviceBindingError):
+    """A signed request or the trading token was refused."""
 
 
 # ---------------------------------------------------------------------------

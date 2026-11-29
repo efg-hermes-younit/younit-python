@@ -30,10 +30,11 @@ with Client() as client:
     print(f"  Current market price:{pos.market_price:.4f} EGP")
     print(f"  Unrealized P&L:      {pos.unrealized_pnl:+.2f} EGP ({pos.unrealized_pnl_pct:+.2f}%)")
 
-    quote = client.quote(SYMBOL)
-    # limit_price = round(quote.last*0.95, 1)  # 1% below market
-    # limit_price = round(quote.min_price*1.01, 1)  # 1% below market
-    limit_price = round(quote.max_price * 0.98, 1)  # 1% below market
+    price = client.live_price(SYMBOL)
+    print(f"Live price: {price.last:.2f} EGP (source: {price.source})")
+    # limit_price = round(price.last*0.95, 1)  # 1% below market
+    # limit_price = round(price.min_price*1.01, 1)  # 1% below market
+    limit_price = round(price.max_price * 0.98, 1)  # 1% below market
 
     try:
         # order = client.sell_market(
