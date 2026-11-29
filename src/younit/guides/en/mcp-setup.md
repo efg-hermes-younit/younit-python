@@ -10,6 +10,8 @@ Younit comes with an AI connector (an MCP server), so you can ask Claude about E
 
 **Updating:** uninstall the old Younit extension first, then install the new file. An old version can keep running otherwise, and old versions cannot sign orders.
 
+**Troubleshooting:** If Claude says the order tools are not available, open Claude Desktop → Settings → Extensions → Younit and set the order tools (buy, sell, amend_order, cancel_order, buy_fund, sell_fund, cancel_fund_order) from Blocked to Ask. Read-only mode in the Younit settings must also be off.
+
 ## Settings
 
 | Setting | Default | What it does |

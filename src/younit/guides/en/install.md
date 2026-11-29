@@ -265,6 +265,7 @@ More in [errors and fixes](errors-and-fixes.md). When the keys need fixing, open
 | An HTML page "Request Rejected ... Your support ID is: ..." | The security firewall refused the request | Run the example again a little later. If it keeps happening, send the **support ID** (not the API key) to [support@younit.io](mailto:support@younit.io). |
 | HTTP 429 or `RateLimited` | Too many requests from this network | Wait 60 seconds, then run it once more. See [rate limits](rate-limits.md). |
 | `git`, `uv` not found right after installing them | The terminal was opened before the install | Close the terminal, open it again, and go back to the folder with `cd`. |
+| `younit-paper`: program not found | Your antivirus may have removed the `younit-paper` launcher | Use `uv run python -m younit.paper` instead (same engine). |
 
 ## Next steps
 
@@ -275,6 +276,8 @@ More in [errors and fixes](errors-and-fixes.md). When the keys need fixing, open
   ```bash
   uv run younit-paper
   ```
+
+  If your antivirus blocks `younit-paper`, use `uv run python -m younit.paper` (same engine).
 
 - **Real orders (Windows only for now):** the first real order enrolls the computer, with **one** Windows administrator prompt; choose **Yes**. See [trading setup](trading-setup.md).
 

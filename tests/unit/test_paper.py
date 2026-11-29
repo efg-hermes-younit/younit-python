@@ -6,6 +6,7 @@ No network: the broker gets fake market data; Client tests use respx.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -936,6 +937,10 @@ class TestRestingOrderNotice:
         broker.place_fund_order(FUND_ID, 1, OperationType.BUY, 24.0)
         assert logged == [("warning", broker_module.RESTING_ORDER_MESSAGE)]
 
+    def test_warning_names_both_ways_to_start_the_engine(self) -> None:
+        message = broker_module.RESTING_ORDER_MESSAGE
+        assert "(or `uv run python -m younit.paper`) in another terminal" in message
+
     def test_pending_fund_order_warns_on_its_own(
         self, broker: PaperBroker, logged: list[tuple[str, str]]
     ) -> None:
@@ -1141,6 +1146,33 @@ class TestPaperEngine:
         assert "Paper trading is off" in capsys.readouterr().err
         assert not respx_mock.calls
         assert not (tmp_path / "paper").exists()
+
+    def test_python_m_younit_paper_refuses_to_start_in_live_mode(self, tmp_path: Path) -> None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("EFG_", "TRADING_ID", "API_KEY"))
+        }
+        env.update(
+            TRADING_ID=conf.FAKE_TRADING_ID,
+            API_KEY=conf.FAKE_API_KEY,
+            EFG_PAPER_TRADING="false",
+            LOCALAPPDATA=str(tmp_path),  # state folder on Windows
+            HOME=str(tmp_path),  # state folder elsewhere
+        )
+        result = subprocess.run(
+            [sys.executable, "-m", "younit.paper"],
+            cwd=tmp_path,  # no repo .env
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 2, result.stderr
+        assert "Paper trading is off" in result.stderr
+        assert not (tmp_path / "younit" / "paper").exists()
+        assert not (tmp_path / ".younit" / "paper").exists()
 
 
 # ---------------------------------------------------------------------------

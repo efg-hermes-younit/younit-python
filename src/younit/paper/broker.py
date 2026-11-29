@@ -75,8 +75,9 @@ NO_PRICE_MESSAGE = (
     "Try again."
 )
 RESTING_ORDER_MESSAGE = (
-    "This order fills only while a paper engine is running: run `uv run younit-paper` in "
-    "another terminal and leave it open, or use Claude Desktop with the Younit extension. "
+    "This order fills only while a paper engine is running: run `uv run younit-paper` "
+    "(or `uv run python -m younit.paper`) in another terminal and leave it open, or use "
+    "Claude Desktop with the Younit extension. "
     "Run only one engine per account."
 )
 _EPSILON = 1e-9
