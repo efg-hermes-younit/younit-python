@@ -65,7 +65,7 @@ When regulatory surveillance spots a suspicious pattern, the broker is contacted
 - [ ] My cancel rate is reasonable; I'm not placing and cancelling in a tight loop
 - [ ] I limit how many orders per second my code can send
 - [ ] I have a stop switch in my code and I know how to revoke my key
-- [ ] Each order has a unique client order ID, so retries don't create duplicates
+- [ ] Before retrying a failed order, I check my open orders, so retries don't create duplicates
 - [ ] My code handles disconnects, stale prices, trading halts and trading-hour boundaries
 - [ ] I trade only my own account and I'm not coordinating with anyone else's orders
 

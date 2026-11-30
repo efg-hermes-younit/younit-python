@@ -73,7 +73,7 @@ What to know about the candles:
 - **Today's daily candle appears the next trading day.** For today, use `today_candles` (below).
 - **The daily `open` is usually the previous day's close**, not the first trade of the day.
 - **The daily `close` is the last trade of the day.** It is not always exactly the official EGX closing price.
-- **Prices are adjusted for splits and bonus shares, not for dividends.**
+- **Prices are adjusted for stock splits.**
 - Price history is a heavy read: 20 per minute. Download once and keep the data, rather than asking again.
 
 Example: `examples/03_historical_prices.py`.

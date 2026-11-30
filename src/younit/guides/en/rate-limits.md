@@ -7,8 +7,8 @@ Every Younit account has limits on how often it can call the API. They protect t
 - **Orders:** 20 per minute in total, and at most 4 per second.
 - **Reads** (quotes, balances, positions, open orders, stock lists): 200 per minute in total, and at most 10 per second.
 - **Heavy reads** (full stock list, order history, fund charts, price history): 20 per minute and 5 per second, for each one separately.
-- **Login:** 10 per minute and 2 per second. **Enrollment:** 3 per hour.
-- **Go over any limit, per minute or per second, and you are blocked for 60 seconds.** Blocked requests get HTTP 429.
+- **Login:** 10 per minute and 2 per second. **Enrollment:** 3 per minute and 20 per hour.
+- **Go over any limit, per minute or per second, and you are blocked for 60 seconds.** Blocked requests get HTTP 429. The block covers every request from your network address, not only the group you went over.
 
 A normal script that keeps one `Client` open (see [good practices](good-practices.md)) stays far below all of these.
 
@@ -20,10 +20,10 @@ The SDK calls these endpoints for you. You only need this table if you want to k
 
 | Endpoint | Limit |
 |---|---|
-| `POST /api/public-keys/token` (login) | 10 per minute, 2 per second, per account |
-| `POST /api/public-keys/devices/enroll` | 3 per hour, per API key |
+| `POST /api/public-keys/token` (login) | 10 per minute, 2 per second |
+| `POST /api/public-keys/devices/enroll` | 3 per minute, 20 per hour |
 
-If you go over: the account cannot log in for 60 seconds (a token it already has keeps working), or the API key cannot enroll for 60 seconds.
+If you go over: every request from your network address is blocked for 60 seconds.
 
 The SDK logs in once when you create a `Client` and reuses the token for its whole life. Logging in often almost always means a `Client` is being created again and again.
 
@@ -40,7 +40,7 @@ The SDK logs in once when you create a `Client` and reuses the token for its who
 
 **Limit:** 20 per minute for all six together, and at most 4 per second.
 
-If you go over: the account is blocked for 60 seconds on all six, **cancels included**. You can always cancel an order from the EFG ONE app while you wait.
+If you go over: every request from your network address is blocked for 60 seconds, **cancels included**. You can also cancel orders from the EFG ONE app.
 
 Amends and cancels count as orders. A strategy that keeps amending or cancelling uses the same 20 per minute.
 
@@ -65,7 +65,7 @@ Amends and cancels count as orders. A strategy that keeps amending or cancelling
 
 **Limit:** 200 per minute and at most 10 per second, for all 14 together.
 
-If you go over: the account is blocked for 60 seconds on these 14 endpoints.
+If you go over: every request from your network address is blocked for 60 seconds.
 
 For live prices, use streaming instead of asking for a quote in a loop. Streaming does not count toward these limits.
 
@@ -81,13 +81,13 @@ For live prices, use streaming instead of asking for a quote in a loop. Streamin
 
 **Limit:** 20 per minute and 5 per second, for each endpoint separately.
 
-If you go over: the account is blocked for 60 seconds on that endpoint.
+If you go over: every request from your network address is blocked for 60 seconds.
 
 The SDK downloads the full stock list once when a `Client` starts and keeps it. Price history and order history change slowly: fetch them once and keep the result instead of asking again in every loop.
 
 ## When you get blocked (HTTP 429)
 
-1. **Stop sending** to that group. Every request during the block is refused and does not shorten it.
+1. **Stop sending.** Every request during the block is refused and does not shorten it.
 2. **Wait 60 seconds.** The block always lasts 60 seconds.
 3. **Then fix the cause.** A block almost always means a loop that runs too often, or a `Client` created inside a loop.
 

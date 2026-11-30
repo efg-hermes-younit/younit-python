@@ -35,22 +35,20 @@ with Client() as client:
 
 ## Why there is an administrator prompt
 
-The security chip only answers the enrollment challenge for a program running with administrator rights. It is needed once, to prove that this chip is real and belongs to this computer. Signing orders afterwards needs no administrator rights.
-
-The person approving must be an administrator **on their own Windows account**. If someone else types their administrator password on your account, enrollment fails because the key belongs to a different Windows account.
+Windows only lets a program with administrator rights complete the chip's enrollment step. It is needed once. Signing orders afterwards needs no administrator rights.
 
 ## One computer per account
 
 Each account trades from **one enrolled computer**, and each computer trades for **one account**. To trade from a different computer:
 
-1. Remove the old computer: on the EFG ONE website, open the API Key page, find the **enrolled devices** section and revoke the old computer. You can revoke at most twice in 24 hours.
+1. Remove the old computer: on the EFG ONE website, open the API Key page, find the **enrolled devices** section and revoke the old computer.
 2. Place an order from the new computer. It enrolls automatically, with one administrator prompt.
 
 If you cannot reach the old computer or the website, contact [support@younit.io](mailto:support@younit.io).
 
 ## Good to know
 
-- **Enrollment limit:** 3 attempts per hour. A declined administrator prompt also counts as an attempt.
+- **Enrollment limit:** 3 attempts per minute and 20 per hour, counted per network address.
 - **Reinstalling is fine.** The SDK keeps its enrollment state in `%LOCALAPPDATA%\younit\device.json`. If that file is deleted (a reinstall, a cleanup tool), the SDK checks with the server on the next order and carries on, with no new administrator prompt.
 - **The chip key stays on the chip.** It cannot be copied to another computer, so copying your project folder or API key to another machine does not let that machine trade.
 - **Antivirus:** the SDK uses a small signed program called `younit-signer`. If your antivirus blocks it, allow it.
@@ -64,7 +62,8 @@ If you cannot reach the old computer or the website, contact [support@younit.io]
 | "The Younit signer could not be started" | Usually antivirus blocked it | Allow `younit-signer` in your antivirus, or contact support. |
 | "No security chip (TPM) was found on this computer" | TPM switched off or missing | Switch it on in the BIOS (see "What you need"). |
 | "The Windows administrator prompt was declined" | You chose No, or closed the prompt | Place the order again and choose Yes. |
-| "Too many enrollment attempts in the last hour" | 3 attempts in the last hour | Wait until the hour passes. |
+| "Too many enrollment attempts in the last hour" | The enrollment limit was reached | Wait an hour, then try again. |
+| "chip not trusted ... does not chain to a trusted TPM maker root" | Your chip is genuine, but our server cannot check this chip type yet (some Intel 11th-generation and newer laptops) | A known issue on our side. Contact support with the full message. |
 | The user already has a device enrolled | This account is enrolled on a different computer | Revoke the old computer on the website (see above). |
 | The device is already enrolled | This computer is enrolled to a different account | One computer trades for one account. Contact support. |
 | "The API key is invalid, expired or revoked" | Keys expire 7 days after creation | Create a new key on the Younit API Key page. |

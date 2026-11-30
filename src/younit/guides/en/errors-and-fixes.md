@@ -37,7 +37,7 @@ When you contact [support@younit.io](mailto:support@younit.io), copy the **full 
 | `OrderRejected` | The exchange or the order service refused the order | Read the message: it is the server's reason. |
 | Order returned with "Placed; status unknown, check list_orders" | The order **was sent and accepted**, but reading its status afterwards failed | Do **not** send it again. Check `client.list_orders()`. |
 | Claude says the order tools are not available | The order tools are set to Blocked in Claude Desktop, or read-only mode is on | Open Claude Desktop → Settings → Extensions → Younit and set the order tools (buy, sell, amend_order, cancel_order, buy_fund, sell_fund, cancel_fund_order) from Blocked to Ask. Read-only mode in the Younit settings must also be off. See [using Younit with AI](mcp-setup.md). |
-| An order you placed as DAY shows a later expiry date | Outside trading hours the exchange gives the next working day, and the SDK places the order as GTD for that day | Cancel it if you did not want it to wait for the next session. |
+| "Overnight order must be at least valid till next working day" | The market is closed and the exchange refused a DAY order | Place the order while the market is open. |
 
 ## Data
 
