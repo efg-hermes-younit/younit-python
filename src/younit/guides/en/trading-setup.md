@@ -48,7 +48,7 @@ If you cannot reach the old computer or the website, contact [support@younit.io]
 
 ## Good to know
 
-- **Enrollment limit:** 3 attempts per minute and 20 per hour, counted per network address.
+- **Enrollment limit:** 3 attempts per hour, counted per network address.
 - **Reinstalling is fine.** The SDK keeps its enrollment state in `%LOCALAPPDATA%\younit\device.json`. If that file is deleted (a reinstall, a cleanup tool), the SDK checks with the server on the next order and carries on, with no new administrator prompt.
 - **The chip key stays on the chip.** It cannot be copied to another computer, so copying your project folder or API key to another machine does not let that machine trade.
 - **Antivirus:** the SDK uses a small signed program called `younit-signer`. If your antivirus blocks it, allow it.

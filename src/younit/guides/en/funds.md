@@ -40,7 +40,7 @@ client.cancel_fund_order(order.order_id)
 
 Examples: `examples/05_funds.py`, `13_buy_fund_order.py`, `14_cancel_fund_order.py`, `15_sell_fund_order.py`.
 
-Fund orders count toward the same order limit as stock orders: 20 per minute in total. See [rate limits](rate-limits.md).
+Fund orders share the order limits with stock orders: new orders (stock and fund together) 4 per minute, and all order requests (place, amend, cancel) 20 per minute and 4 per second. See [rate limits](rate-limits.md).
 
 ## In paper trading
 

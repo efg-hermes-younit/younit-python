@@ -31,7 +31,7 @@ Start with read-only on. When you turn it off, keep the order cap low until you 
 - The **first order enrolls your computer**, with one Windows administrator prompt, exactly as with the SDK. See [trading setup](trading-setup.md). One computer trades for one account.
 - After each order, Claude can check its live status from the order stream, and list your open orders.
 - If an order times out or fails, Claude is told to **check your open orders before trying again**, so the same order is not sent twice.
-- Orders through Claude count toward the same limits as your own scripts: 20 per minute. Running scripts and Claude at the same time on the same network shares the limits. See [rate limits](rate-limits.md).
+- Orders through Claude count toward the same limits as your own scripts: 4 new orders per minute (stock and fund together), and 20 order requests (place, amend, cancel) per minute. Running scripts and Claude at the same time on the same network shares the limits. See [rate limits](rate-limits.md).
 
 ## What you can ask
 
