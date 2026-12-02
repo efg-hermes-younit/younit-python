@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ssl
+
 import conftest as conf
 import httpx
 import pytest
@@ -24,6 +26,7 @@ from younit.http import (
     build_httpx_client,
     execute_with_retry,
     raise_for_status,
+    shared_ssl_context,
     timed_request,
 )
 
@@ -169,6 +172,22 @@ class TestBuildHttpxClient:
         finally:
             client.close()
 
+    def test_two_clients_reuse_one_verifying_context(self) -> None:
+        s = Settings(trading_id="p", api_key="s")
+        first = build_httpx_client(s)
+        second = build_httpx_client(s)
+        try:
+            context = shared_ssl_context()
+            assert shared_ssl_context() is context
+            assert context.verify_mode == ssl.CERT_REQUIRED
+            assert context.check_hostname is True
+            for client in (first, second):
+                pool = client._transport._pool  # type: ignore[attr-defined]
+                assert pool._ssl_context is context
+        finally:
+            first.close()
+            second.close()
+
 
 class TestExecuteWithRetry:
     """Unit tests for the retry-wrapped request executor."""
@@ -177,7 +196,7 @@ class TestExecuteWithRetry:
         respx_mock.get("https://api.test/api/v1/stocks").mock(
             return_value=httpx.Response(200, json={"ok": True})
         )
-        with httpx.Client() as http:
+        with httpx.Client(verify=shared_ssl_context()) as http:
             response = execute_with_retry(
                 http,
                 "GET",
@@ -194,7 +213,7 @@ class TestExecuteWithRetry:
             httpx.Response(500, json={}),
             httpx.Response(200, json={"ok": True}),
         ]
-        with httpx.Client() as http:
+        with httpx.Client(verify=shared_ssl_context()) as http:
             response = execute_with_retry(
                 http,
                 "GET",
@@ -211,7 +230,7 @@ class TestExecuteWithRetry:
     ) -> None:
         route = respx_mock.get("https://api.test/api/v1/stocks")
         route.mock(return_value=httpx.Response(500, json={}))
-        with httpx.Client() as http:
+        with httpx.Client(verify=shared_ssl_context()) as http:
             response = execute_with_retry(
                 http,
                 "GET",
@@ -226,7 +245,7 @@ class TestExecuteWithRetry:
     def test_post_to_order_path_never_retried(self, respx_mock: respx.MockRouter) -> None:
         route = respx_mock.post("https://api.test/api/v1/orders/normal")
         route.mock(return_value=httpx.Response(500, json={}))
-        with httpx.Client() as http:
+        with httpx.Client(verify=shared_ssl_context()) as http:
             response = execute_with_retry(
                 http,
                 "POST",
@@ -243,7 +262,7 @@ class TestExecuteWithRetry:
     ) -> None:
         route = respx_mock.get("https://api.test/api/v1/stocks")
         route.mock(side_effect=httpx.ConnectError("boom"))
-        with httpx.Client() as http, pytest.raises(httpx.ConnectError):
+        with httpx.Client(verify=shared_ssl_context()) as http, pytest.raises(httpx.ConnectError):
             execute_with_retry(
                 http,
                 "GET",
@@ -258,7 +277,7 @@ class TestExecuteWithRetry:
         route = respx_mock.get("https://api.test/api/v1/stocks").mock(
             return_value=httpx.Response(200, json={})
         )
-        with httpx.Client() as http:
+        with httpx.Client(verify=shared_ssl_context()) as http:
             execute_with_retry(
                 http,
                 "GET",
