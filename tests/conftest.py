@@ -13,6 +13,7 @@ import pytest
 import respx
 
 from younit.config import _TOKEN_URL, Settings
+from younit.http import shared_ssl_context
 
 # ---------------------------------------------------------------------------
 # Constants / canned response data
@@ -42,6 +43,12 @@ def _isolate_working_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: pathli
     monkeypatch.chdir(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the sleep between retries. The number of retries is unchanged."""
+    monkeypatch.setattr("younit.http._RETRY_BACKOFF_BASE", 0)
+
+
 @pytest.fixture
 def settings() -> Settings:
     """Minimal Settings instance for testing."""
@@ -54,7 +61,7 @@ def settings() -> Settings:
 @pytest.fixture
 def mock_http() -> httpx.Client:
     """A real httpx.Client instance for use in mocked tests."""
-    return httpx.Client()
+    return httpx.Client(verify=shared_ssl_context())
 
 
 @pytest.fixture

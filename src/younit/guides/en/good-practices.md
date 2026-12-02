@@ -28,7 +28,7 @@ If your program has several parts (a strategy, a dashboard, a logger), create th
 
 ## 2. The first order is slower than the rest
 
-The first order in a program does a few one-time steps: it finds your trading profile and starts the security chip. Expect about 2 seconds for the first order and about 1 second for the next ones. On a computer that is not enrolled yet, the first order also enrolls it (see [trading setup](trading-setup.md)).
+The first order in a program does a few one-time steps: it finds your trading profile and starts the security chip, so it takes longer than the orders after it. On a computer that is not enrolled yet, the first order also enrolls it (see [trading setup](trading-setup.md)).
 
 This is another reason to keep one `Client` alive: the one-time steps happen once per `Client`, not once per order.
 
@@ -54,21 +54,21 @@ The stock list, price history and order history change slowly and are the heavie
 
 ## 5. Pace your orders
 
-The limit is 20 orders per minute and 4 per second, and amends and cancels count as orders. Build a pause into your order loop instead of relying on the limit to stop you:
+New orders are limited to 4 per minute, stock and fund together. All order requests (place, amend, cancel) are limited to 20 per minute and 4 per second. Build a pause into your order loop instead of relying on the limit to stop you:
 
 ```python
 import time
 
 for plan in planned_orders:
     client.buy_limit(plan.symbol, plan.qty, plan.price)
-    time.sleep(3)  # about 20 per minute at most
+    time.sleep(15)  # about 4 new orders per minute at most
 ```
 
-If your strategy needs more than 20 orders a minute, it is probably placing and cancelling too often. See the [fair trading guide](fair-trading.md): a high cancel rate can also look like market manipulation.
+If your strategy needs more than 4 new orders a minute, it is probably placing and cancelling too often. See the [fair trading guide](fair-trading.md): a high cancel rate can also look like market manipulation.
 
 ## 6. Handle a block calmly
 
-If you go over a limit, calls raise `RateLimited` (HTTP 429) and the account is blocked for 60 seconds. Wait, then continue. Never retry in a tight loop: every retry during the block is refused and keeps it going.
+If you go over a limit, calls raise `RateLimited` (HTTP 429) and every request from your network address is blocked for 60 seconds. Wait, then continue. Never retry in a tight loop: every retry during the block is refused and keeps it going.
 
 ```python
 import time
@@ -125,9 +125,9 @@ If an order call fails with a network error or a timeout, the order may still ha
 - Keys expire 7 days after you create them. When you see "The API key is invalid, expired or revoked", create a new key on the Younit API Key page.
 - If a key leaks, revoke it immediately.
 
-## 11. One account, one set of limits
+## 11. One network, one set of limits
 
-Everything you run on the same account shares the same limits: two scripts, a notebook, and the MCP server in an AI assistant all count together. If you run several programs, give the important one (usually the trading one) most of the room.
+Limits are counted per network address. Everything sent from the same internet connection shares them: two scripts, a notebook, the MCP server in an AI assistant, and other people on the same office or home network all count together. If you run several programs, give the important one (usually the trading one) most of the room.
 
 ## Questions
 

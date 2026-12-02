@@ -11,6 +11,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [0.2.1] - 2026-12-02
+
+### Changed
+- Guides and MCP instructions: placing new orders (stock and fund together) is limited to 4 per minute. Amends and cancels are unchanged (all order requests 20 per minute, 4 per second).
+- Guides: only verified facts. Any limit blocks every request from the network address for 60 seconds; prices are adjusted for stock splits; no automatic GTD outside market hours; enrollment 3 attempts per hour.
+- Tests: one shared SSL context per process and no retry backoff in tests; full suite about 2 minutes with pytest -n auto (pytest-xdist added to dev).
+
+---
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
@@ -167,7 +176,8 @@ Initial public release.
   at `diagnostics/efghermesone-identity-pinned-cert.pem` as a rollback
   safety net.
 
-[Unreleased]: https://github.com/efg-hermes-younit/younit-python/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/efg-hermes-younit/younit-python/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/efg-hermes-younit/younit-python/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/efg-hermes-younit/younit-python/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/efg-hermes-younit/younit-python/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/efg-hermes-younit/younit-python/releases/tag/v0.1.0

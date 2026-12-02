@@ -1,14 +1,15 @@
 # Younit API rate limits
 
-Every Younit account has limits on how often it can call the API. They protect the platform and keep it fast for everyone. This page lists the limits, what happens when you hit one, and how to stay well under them.
+Younit has limits on how often the API can be called. They protect the platform and keep it fast for everyone. This page lists the limits, what happens when you hit one, and how to stay well under them.
 
 ## The short version
 
-- **Orders:** 20 per minute in total, and at most 4 per second.
+- **New orders** (placing a stock or fund order): 4 per minute, stock and fund together. Amends and cancels do not count toward these 4.
+- **All order requests** (place, amend, cancel): 20 per minute in total, and at most 4 per second. New orders count toward these 20 too.
 - **Reads** (quotes, balances, positions, open orders, stock lists): 200 per minute in total, and at most 10 per second.
 - **Heavy reads** (full stock list, order history, fund charts, price history): 20 per minute and 5 per second, for each one separately.
-- **Login:** 10 per minute and 2 per second. **Enrollment:** 3 per hour.
-- **Go over any limit, per minute or per second, and you are blocked for 60 seconds.** Blocked requests get HTTP 429.
+- **Login:** 10 per minute and 2 per second. **Enrollment:** 3 attempts per hour.
+- **Go over any limit, per minute or per second, and you are blocked for 60 seconds.** Blocked requests get HTTP 429. The block covers every request from your network address, not only the group you went over.
 
 A normal script that keeps one `Client` open (see [good practices](good-practices.md)) stays far below all of these.
 
@@ -20,10 +21,10 @@ The SDK calls these endpoints for you. You only need this table if you want to k
 
 | Endpoint | Limit |
 |---|---|
-| `POST /api/public-keys/token` (login) | 10 per minute, 2 per second, per account |
-| `POST /api/public-keys/devices/enroll` | 3 per hour, per API key |
+| `POST /api/public-keys/token` (login) | 10 per minute, 2 per second |
+| `POST /api/public-keys/devices/enroll` | 3 attempts per hour |
 
-If you go over: the account cannot log in for 60 seconds (a token it already has keeps working), or the API key cannot enroll for 60 seconds.
+If you go over: every request from your network address is blocked for 60 seconds.
 
 The SDK logs in once when you create a `Client` and reuses the token for its whole life. Logging in often almost always means a `Client` is being created again and again.
 
@@ -38,11 +39,14 @@ The SDK logs in once when you create a `Client` and reuses the token for its who
 | `PATCH /api/v1/orders/fund/{orderId}` (amend fund order) |
 | `POST /api/v1/orders/fund/{orderId}/cancel` (cancel fund order) |
 
-**Limit:** 20 per minute for all six together, and at most 4 per second.
+**Limits:**
 
-If you go over: the account is blocked for 60 seconds on all six, **cancels included**. You can always cancel an order from the EFG ONE app while you wait.
+- **New orders:** 4 per minute for `POST /api/v1/orders/normal` and `POST /api/v1/orders/fund` together. Stock and fund orders share these 4.
+- **All six together:** 20 per minute, and at most 4 per second. New orders count toward these 20 too.
 
-Amends and cancels count as orders. A strategy that keeps amending or cancelling uses the same 20 per minute.
+If you go over: every request from your network address is blocked for 60 seconds, **cancels included**. You can also cancel orders from the EFG ONE app.
+
+Amends and cancels do not count toward the 4 new orders per minute, only toward the 20 per minute for all six. A strategy that keeps amending or cancelling uses up those 20.
 
 ### 3. Reads
 
@@ -65,7 +69,7 @@ Amends and cancels count as orders. A strategy that keeps amending or cancelling
 
 **Limit:** 200 per minute and at most 10 per second, for all 14 together.
 
-If you go over: the account is blocked for 60 seconds on these 14 endpoints.
+If you go over: every request from your network address is blocked for 60 seconds.
 
 For live prices, use streaming instead of asking for a quote in a loop. Streaming does not count toward these limits.
 
@@ -81,13 +85,13 @@ For live prices, use streaming instead of asking for a quote in a loop. Streamin
 
 **Limit:** 20 per minute and 5 per second, for each endpoint separately.
 
-If you go over: the account is blocked for 60 seconds on that endpoint.
+If you go over: every request from your network address is blocked for 60 seconds.
 
 The SDK downloads the full stock list once when a `Client` starts and keeps it. Price history and order history change slowly: fetch them once and keep the result instead of asking again in every loop.
 
 ## When you get blocked (HTTP 429)
 
-1. **Stop sending** to that group. Every request during the block is refused and does not shorten it.
+1. **Stop sending.** Every request during the block is refused and does not shorten it.
 2. **Wait 60 seconds.** The block always lasts 60 seconds.
 3. **Then fix the cause.** A block almost always means a loop that runs too often, or a `Client` created inside a loop.
 
@@ -95,9 +99,9 @@ Do not retry immediately in a loop. Instant retries keep the block going.
 
 ## Things that are easy to miss
 
-- **Limits are counted per network address for now.** Everything sent from the same internet connection shares the limits: two scripts, a script and the AI connector, or different people on the same office or home network. If you are blocked without having sent much, this is the likely reason. Counting per account is planned.
+- **Limits are counted per network address.** Everything sent from the same internet connection shares the limits: two scripts, a script and the AI connector, or different people on the same office or home network. If you are blocked without having sent much, this is the likely reason.
 - **Refused requests count.** A request the server rejects (wrong price, unknown order) still counts toward the limit.
-- **Per second matters too.** Twenty orders sent in one burst break the 4 per second limit even though they are within 20 per minute. Spread them out.
+- **Per second matters too.** Five cancels sent in one burst break the 4 per second limit even though they are within 20 per minute. Spread them out.
 
 ## Questions
 

@@ -17,7 +17,10 @@ refuses every request to the six order endpoints before it is signed or sent.
 from __future__ import annotations
 
 import functools
+import os
 import re
+import ssl
+import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -49,6 +52,36 @@ _NO_RETRY_PATHS = frozenset({"/api/v1/orders/normal"})
 
 _MAX_RETRIES = 3
 _RETRY_BACKOFF_BASE = 0.5  # seconds; doubles each attempt
+
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def shared_ssl_context() -> ssl.SSLContext:
+    """Return one verifying SSL context, built once per process.
+
+    Building a context loads the whole CA bundle, which takes seconds on some
+    Windows machines. Every ``httpx.Client`` would otherwise build its own.
+
+    The trust is the same as httpx's default: ``SSL_CERT_FILE`` or
+    ``SSL_CERT_DIR`` when set, otherwise the certifi bundle. Verification stays
+    on (``CERT_REQUIRED`` and hostname check).
+    """
+    global _SSL_CONTEXT
+    with _SSL_CONTEXT_LOCK:
+        if _SSL_CONTEXT is None:
+            cert_file = os.environ.get("SSL_CERT_FILE")
+            cert_dir = os.environ.get("SSL_CERT_DIR")
+            if cert_file and os.path.isfile(cert_file):
+                context = ssl.create_default_context(cafile=cert_file)
+            elif cert_dir and os.path.isdir(cert_dir):
+                context = ssl.create_default_context(capath=cert_dir)
+            else:
+                import certifi
+
+                context = ssl.create_default_context(cafile=certifi.where())
+            _SSL_CONTEXT = context
+        return _SSL_CONTEXT
 
 
 class BearerTokenAuth(httpx.Auth):
@@ -136,7 +169,8 @@ def build_default_headers(settings: Settings) -> dict[str, str]:
 def build_httpx_client(settings: Settings) -> httpx.Client:
     """Construct the ``httpx.Client`` used by the SDK.
 
-    Uses httpx's standard default TLS verification (system CA trust store).
+    Uses standard TLS verification with the same trust as httpx's default,
+    through one SSL context shared by every client (see :func:`shared_ssl_context`).
     A pinned single-leaf-cert workaround was used here from 2026-08 to
     2026-09-13 to route around what looked like a broken certificate chain
     on the trading/identity host; live verification on 2026-09-13 confirmed
@@ -174,6 +208,7 @@ def build_httpx_client(settings: Settings) -> httpx.Client:
     return client_class(
         timeout=timeout,
         follow_redirects=True,
+        verify=shared_ssl_context(),
         # Cookies are enabled by default in httpx.Client
     )
 

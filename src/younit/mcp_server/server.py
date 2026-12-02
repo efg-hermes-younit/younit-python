@@ -80,8 +80,9 @@ INSTALL_INSTRUCTIONS = (
 SAFETY_INSTRUCTIONS = (
     "Orders use real money. Order tools exist only when read-only mode is off, and the server "
     "caps each order's value and the number of orders per day; get_safety_settings shows the "
-    "current settings. Limits per account: orders 20 per minute and 4 per second (amends and "
-    "cancels count); reads 200 per minute; heavy reads 20 per minute each. If a tool reports "
+    "current settings. Limits per network address: new orders (stock and fund together) 4 per "
+    "minute; all order requests (place, amend, cancel) 20 per minute and 4 per second; reads "
+    "200 per minute; heavy reads 20 per minute each. If a tool reports "
     "rate limited, wait at least 60 seconds and do not retry in a loop. Never retry an order "
     "tool that timed out or failed: call list_orders first to check whether it was placed. "
     "Stock order tools report the status from the live order stream. If the status is "

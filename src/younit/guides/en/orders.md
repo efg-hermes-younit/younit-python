@@ -69,11 +69,11 @@ Examples: `examples/10_amend_order.py`, `11_cancel_order.py`.
 
 ## Outside trading hours
 
-If you place a DAY order when the exchange is not taking orders, the exchange gives the next working day, and the SDK places the order as a GTD order for that day. The returned order shows the new expiry. Cancel it if you did not want it to wait for the next session.
+When the market is closed, the exchange can refuse a DAY order with "Overnight order must be at least valid till next working day". Place orders while the market is open.
 
 ## Limits
 
-Placing, amending and cancelling all count as orders: **20 per minute and at most 4 per second**. Go over and orders are blocked for 60 seconds. You can always cancel from the EFG ONE app while you wait. See [rate limits](rate-limits.md).
+New orders (stock and fund together) are limited to **4 per minute**. All order requests (placing, amending and cancelling) are limited to **20 per minute and at most 4 per second**; new orders count toward these too. Go over and every request from your network address is blocked for 60 seconds. You can also cancel orders from the EFG ONE app. See [rate limits](rate-limits.md).
 
 ## Practise first
 
